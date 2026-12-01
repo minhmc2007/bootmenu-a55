@@ -1,0 +1,21 @@
+# OneUI 9 Boot Menu - configuration
+# Read at every boot by post-fs-data.sh (KEY=VALUE, sourced by the shell).
+
+# Seconds the boot waits for the POWER key before continuing anyway.
+# Range 5..3600.
+TIMEOUT=300
+
+# Seconds the menu waits during a soft/userspace reboot. KernelSU stops the
+# framework, re-runs post-fs-data, then starts the services again. It waits
+# 35 s for that stage; a longer menu can be cut off. Keep this below 35 s.
+SOFT_TIMEOUT=20
+
+# Texts shown on the menu screen.
+TITLE_TEXT="OneUI 9 Boot Menu"
+STATUS_TEXT="Success"
+MESSAGE_TEXT="Press POWER button to continue booting process"
+
+# 1 = skip the menu on the next boot after 3 boots in a row never reached
+# boot completed. The counter resets after a completed boot.
+# 0 = always show the menu.
+FAILSAFE=1

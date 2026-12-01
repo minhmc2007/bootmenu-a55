@@ -1,0 +1,6 @@
+id=oneui9_bootmenu
+name=OneUI 9 Boot Menu (pre-zygote hijack)
+version=v1.0.0
+versionCode=10000
+author=minhmc2077
+description=Shows a menu before zygote on the raw display (fbdev or DRM). Waits for POWER or TIMEOUT, then continues the boot. Logs to /sdcard/boot.log. The system partition is unchanged.
