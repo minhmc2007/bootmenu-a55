@@ -1,9 +1,8 @@
 # Soft / userspace reboot
 
-KernelSU's soft reboot stops the framework, re-runs the module scripts, and
-waits 35 s for `post-fs-data` before starting the services again. The menu
-has to appear inside that window, and the display has to be taken away from
-the stopped framework first.
+KernelSU's soft reboot stops the framework and re-runs the module scripts
+before starting the services again. The display has to be taken away from the
+stopped framework first.
 
 ## Detection
 
@@ -14,9 +13,17 @@ the stopped framework first.
 
 ## Budget
 
-`SOFT_TIMEOUT` (default 20 s) replaces `TIMEOUT` on a soft reboot.
-`post-fs-data.sh` also runs the binary under `timeout -k 5 <SOFT_TIMEOUT+10>`
-so a hung menu cannot hold the stage. Keep `SOFT_TIMEOUT` well below 35 s.
+`SOFT_TIMEOUT` (default 300 s) replaces `TIMEOUT` for the menu countdown on a
+soft reboot. It does not limit the Alpine console. `post-fs-data.sh` runs the
+binary under `timeout -k 5 <TIMEOUT+3600>` so a hung menu cannot hold the
+stage forever; the console shares that budget.
+
+## Watchdog
+
+The kernel softdog (`/dev/watchdog1`, 100 s) is petted by system_server's
+watchdog thread. A soft reboot stops system_server but leaves the timer armed.
+`post-fs-data.sh` pets the device while the menu is up, otherwise an idle menu
+panics the kernel before system_server restarts.
 
 ## Display takeover
 

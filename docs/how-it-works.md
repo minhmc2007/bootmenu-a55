@@ -39,10 +39,12 @@ Every `/dev/input/event*` is opened and checked with `EVIOCGBIT` for
 polled. VOL up/down moves the selection, POWER activates it. Reading evdev
 does not consume the key for Android.
 
-The console also opens the first multitouch device whose name contains
-`touchscreen` and reads `ABS_MT_POSITION_X/Y` and `ABS_MT_TRACKING_ID` for
-taps. The touch range is scaled to the display. Touch input is only used for
-the on-screen keyboard; the menu ignores it.
+The menu and the console open the first multitouch device whose name contains
+`touchscreen` and read `ABS_MT_POSITION_X/Y` and `ABS_MT_TRACKING_ID` for
+taps. The touch range is scaled to the display. A gesture that moves more than
+40 units is ignored, so only taps activate a button or key. The menu has
+Android, Alpine, and Help buttons. Any VOL, POWER, or touch input cancels the
+boot timeout and hides the countdown.
 
 ## Alpine console
 

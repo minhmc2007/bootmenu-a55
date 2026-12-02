@@ -55,7 +55,8 @@ chmod +x $MOCK/mod/bin_dir_stub
 mkdir -p $MOCK/mod/bin
 cp $MOCK/mod/bin_dir_stub $MOCK/mod/bin/bootmenu
 sed -i "s|^log \"menu: POWER key received\"|log \"menu: POWER key received\"|" $MOCK/mod/post-fs-data.sh
-sed -e 's|^BIN=.*|BIN="$MODDIR/bin/bootmenu"|' $MOCK/mod/post-fs-data.sh > $MOCK/mod/pfd_mock.sh
+sed -e 's|^BIN=.*|BIN="$MODDIR/bin/bootmenu"|' \
+    -e 's|/dev/watchdog1|/dev/null|g' $MOCK/mod/post-fs-data.sh > $MOCK/mod/pfd_mock.sh
 # force the soft-reboot path (KernelSU writes this marker before "stop")
 touch $MOCK/mod/.soft-reboot
 STUB_LOG=$MOCK/stub.log sh $MOCK/mod/pfd_mock.sh
@@ -69,6 +70,8 @@ grep -q "mode: soft/userspace reboot" $MOCK/mod/logs/boot-*.log && echo "T3f PAS
 grep -q "menu: POWER key received" $MOCK/mod/logs/boot-*.log && echo "T3c PASS: rc=0 handled as power press"
 grep -q "post-fs-data done" $MOCK/mod/logs/boot-*.log && echo "T3d PASS: handoff logged"
 grep -q "failsafe: boot attempt" $MOCK/mod/logs/boot-*.log && echo "T3e PASS: failsafe armed"
+grep -q "watchdog: petting" $MOCK/mod/logs/boot-*.log && echo "T3h PASS: soft reboot pets the softdog"
+grep -q "watchdog: stopped petting" $MOCK/mod/logs/boot-*.log && echo "T3i PASS: softdog petting stopped after the menu"
 
 # Test 4: failsafe skip after 3 failures
 rm -rf $MOCK/mod/logs $MOCK/mod/.failcount $MOCK/mod/.booted

@@ -5,10 +5,9 @@
 # Range 5..3600.
 TIMEOUT=300
 
-# Seconds the menu waits during a soft/userspace reboot. KernelSU stops the
-# framework, re-runs post-fs-data, then starts the services again. It waits
-# 35 s for that stage; a longer menu can be cut off. Keep this below 35 s.
-SOFT_TIMEOUT=20
+# Seconds the menu waits during a soft/userspace reboot. This only shortens
+# the menu countdown; the Alpine console is bounded by TIMEOUT + 3600.
+SOFT_TIMEOUT=300
 
 # Text shown at the top of the menu.
 TITLE_TEXT="Android Boot Menu"

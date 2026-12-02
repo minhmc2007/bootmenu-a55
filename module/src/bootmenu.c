@@ -930,6 +930,11 @@ static int g_touch_xmin, g_touch_xmax = 1079;
 static int g_touch_ymin, g_touch_ymax = 2339;
 static int g_touch_x, g_touch_y;
 static int g_touch_down;
+static int g_touch_start_x, g_touch_start_y;
+static int g_touch_have_x, g_touch_have_y;
+static int g_touch_moved;
+
+#define TOUCH_SLOP 40
 
 static int touch_open(void)
 {
@@ -1011,26 +1016,54 @@ static int touch_read(int *tx, int *ty)
             if (e->type == EV_ABS_) {
                 if (e->code == ABS_MT_POSITION_X_) {
                     g_touch_x = e->value;
+                    if (g_touch_down) {
+                        if (!g_touch_have_x) {
+                            g_touch_start_x = e->value;
+                            g_touch_have_x = 1;
+                        } else if (abs(e->value - g_touch_start_x) > TOUCH_SLOP) {
+                            g_touch_moved = 1;
+                        }
+                    }
                 } else if (e->code == ABS_MT_POSITION_Y_) {
                     g_touch_y = e->value;
+                    if (g_touch_down) {
+                        if (!g_touch_have_y) {
+                            g_touch_start_y = e->value;
+                            g_touch_have_y = 1;
+                        } else if (abs(e->value - g_touch_start_y) > TOUCH_SLOP) {
+                            g_touch_moved = 1;
+                        }
+                    }
                 } else if (e->code == ABS_MT_TRACKING_ID_) {
                     if (e->value >= 0) {
                         g_touch_down = 1;
+                        g_touch_have_x = g_touch_have_y = 0;
+                        g_touch_start_x = g_touch_x;
+                        g_touch_start_y = g_touch_y;
+                        g_touch_moved = 0;
                     } else if (g_touch_down) {
                         g_touch_down = 0;
-                        *tx = g_touch_x;
-                        *ty = g_touch_y;
-                        tap = 1;
+                        if (!g_touch_moved) {
+                            *tx = g_touch_x;
+                            *ty = g_touch_y;
+                            tap = 1;
+                        }
                     }
                 }
             } else if (e->type == EV_KEY_ && e->code == KEY_BTN_TOUCH_) {
                 if (e->value && !g_touch_down) {
                     g_touch_down = 1;
+                    g_touch_have_x = g_touch_have_y = 0;
+                    g_touch_start_x = g_touch_x;
+                    g_touch_start_y = g_touch_y;
+                    g_touch_moved = 0;
                 } else if (!e->value && g_touch_down) {
                     g_touch_down = 0;
-                    *tx = g_touch_x;
-                    *ty = g_touch_y;
-                    tap = 1;
+                    if (!g_touch_moved) {
+                        *tx = g_touch_x;
+                        *ty = g_touch_y;
+                        tap = 1;
+                    }
                 }
             }
         }
@@ -1044,6 +1077,28 @@ static void touch_flush(void)
     if (g_touch_fd < 0) return;
     while (read(g_touch_fd, evs, sizeof(evs)) > 0) {}
     g_touch_down = 0;
+    g_touch_have_x = g_touch_have_y = 0;
+    g_touch_moved = 0;
+}
+
+static int input_pending(void)
+{
+    struct pollfd pfds[1 + MAX_KEYS];
+    int np = 0;
+    if (g_touch_fd >= 0) {
+        pfds[np].fd = g_touch_fd;
+        pfds[np].events = POLLIN;
+        pfds[np].revents = 0;
+        np++;
+    }
+    for (int i = 0; i < g_nkeys; i++) {
+        pfds[np].fd = g_kfds[i].fd;
+        pfds[np].events = POLLIN;
+        pfds[np].revents = 0;
+        np++;
+    }
+    if (np == 0) return 0;
+    return poll(pfds, (nfds_t)np, 0) > 0;
 }
 
 static void buzz(const char *path)
@@ -1070,6 +1125,8 @@ static int ui_scale(int w)
 
 static const char *g_items[] = { "Android", "Alpine Linux" };
 #define N_ITEMS ((int)(sizeof(g_items) / sizeof(g_items[0])))
+#define MENU_HELP N_ITEMS
+#define N_BUTTONS (N_ITEMS + 1)
 
 static void render_menu(canvas *c, int sel, int seconds_left)
 {
@@ -1110,6 +1167,13 @@ static void render_menu(canvas *c, int sel, int seconds_left)
         cnv_text(c, (W - tw) / 2, ry + (row_h - s * 4 - tgh) / 2, ts, col, g_items[i]);
     }
 
+    int hy = list_y + N_ITEMS * row_h;
+    int hh = row_h - s * 4;
+    cnv_rect(c, box_x, hy, box_w, hh, COL_PANEL);
+    cnv_rect(c, box_x, hy, 4 * s, hh, COL_GREEN_D);
+    int hw = text_w(ts, "Help");
+    cnv_text(c, (W - hw) / 2, hy + (hh - tgh) / 2, ts, COL_WHITE, "Help");
+
     int fy = H - H / 8;
     cnv_text_center(c, fy, s, COL_DIM, "VOL +/-  select     POWER  ok");
     char buf[128];
@@ -1119,6 +1183,68 @@ static void render_menu(canvas *c, int sel, int seconds_left)
     }
     if (g_notice[0])
         cnv_text_center(c, fy - gh - gh / 2, s, COL_RED, g_notice);
+}
+
+static void render_help(canvas *c)
+{
+    static const char *lines[] = {
+        "Menu",
+        "VOL + / -     move",
+        "POWER         start",
+        "tap a button  start",
+        "tap Help      this page",
+        "",
+        "Alpine console",
+        "tap keys      type",
+        "POWER         Enter",
+        "VOL + / -     up / down",
+        "tap both VOL  keyboard",
+        "hold both VOL back to menu",
+        "",
+        "tap anywhere to return",
+    };
+    int W = c->w, H = c->h;
+    int s = ui_scale(W);
+    int ts = s + 1;
+    int gh = BM_FONT_H * s;
+    int tgh = BM_FONT_H * ts;
+
+    cnv_fill(c, COL_BG);
+    cnv_rect(c, 0, 0, W, 3, COL_PANEL);
+    cnv_rect(c, 0, H - 3, W, 3, COL_PANEL);
+
+    int y = H / 12;
+    cnv_text_center(c, y, ts, COL_WHITE, "Help");
+    y += tgh + gh;
+    int n = (int)(sizeof(lines) / sizeof(lines[0]));
+    for (int i = 0; i < n; i++) {
+        uint32_t col = COL_DIM;
+        if (i == 0 || i == 6)
+            col = COL_GREEN;
+        else if (i == n - 1)
+            col = COL_WHITE;
+        if (lines[i][0])
+            cnv_text_center(c, y, s, col, lines[i]);
+        y += gh + gh / 3;
+    }
+}
+
+static int menu_hit(canvas *c, int x, int y)
+{
+    int W = c->w, H = c->h;
+    int s = ui_scale(W);
+    int tgh = BM_FONT_H * (s + 1);
+    int row_h = tgh + tgh / 2;
+    int box_w = W * 76 / 100;
+    int box_x = (W - box_w) / 2;
+    int list_y = H * 38 / 100;
+
+    if (x < box_x || x >= box_x + box_w) return -1;
+    for (int i = 0; i < N_BUTTONS; i++) {
+        int ry = list_y + i * row_h;
+        if (y >= ry && y < ry + row_h - s * 4) return i;
+    }
+    return -1;
 }
 
 typedef struct {
@@ -1857,31 +1983,96 @@ static int alpine_console(canvas *c)
 static int menu_run(canvas *c, int timeout)
 {
     int sel = 0;
+    int help = 0;
     int dirty = 1;
     int last_left = -2;
     time_t deadline = timeout > 0 ? time(NULL) + timeout : 0;
 
     alpine_check();
+    touch_flush();
 
     for (;;) {
         int left = deadline ? (int)(deadline - time(NULL)) : -1;
-        if (deadline && left <= 0)
-            return MENU_TIMEOUT;
+        if (deadline && left <= 0) {
+            if (!input_pending())
+                return MENU_TIMEOUT;
+            deadline = 0;
+            left = -1;
+        }
 
         if (g_disp.type && (dirty || left != last_left)) {
-            render_menu(c, sel, left);
+            if (help)
+                render_help(c);
+            else
+                render_menu(c, sel, left);
             disp_commit(c);
             last_left = left;
             dirty = 0;
         }
 
-        poll(g_kfds, (nfds_t)g_nkeys, 30);
+        struct pollfd pfds[1 + MAX_KEYS];
+        int np = 0;
+        int touch_idx = -1;
+        if (g_touch_fd >= 0) {
+            touch_idx = np;
+            pfds[np].fd = g_touch_fd;
+            pfds[np].events = POLLIN;
+            pfds[np].revents = 0;
+            np++;
+        }
+        for (int i = 0; i < g_nkeys; i++) {
+            pfds[np].fd = g_kfds[i].fd;
+            pfds[np].events = POLLIN;
+            pfds[np].revents = 0;
+            np++;
+        }
+        poll(pfds, (nfds_t)np, 30);
         if (g_disp.type == 2) drm_keepalive();
+
+        if (touch_idx >= 0 && (pfds[touch_idx].revents & POLLIN)) {
+            int rx, ry;
+            if (touch_read(&rx, &ry)) {
+                deadline = 0;
+                if (help) {
+                    help = 0;
+                    dirty = 1;
+                } else {
+                    int span = g_touch_xmax - g_touch_xmin + 1;
+                    int span_y = g_touch_ymax - g_touch_ymin + 1;
+                    int x = (rx - g_touch_xmin) * c->w / span;
+                    int y = (ry - g_touch_ymin) * c->h / span_y;
+                    int hit = menu_hit(c, x, y);
+                    if (hit == MENU_ANDROID) {
+                        bm_log("menu: selected %s (touch)", g_items[0]);
+                        return MENU_ANDROID;
+                    } else if (hit == MENU_ALPINE) {
+                        sel = MENU_ALPINE;
+                        if (!g_alpine_ok) {
+                            g_notice = "Alpine Linux is not installed";
+                            buzz(g_vibepath);
+                            dirty = 1;
+                        } else {
+                            bm_log("menu: selected %s (touch)", g_items[1]);
+                            return MENU_ALPINE;
+                        }
+                    } else if (hit == MENU_HELP) {
+                        help = 1;
+                        dirty = 1;
+                    }
+                }
+            }
+        }
 
         struct key_event ev[32];
         int n = input_drain(ev, 32);
         for (int i = 0; i < n; i++) {
             if (ev[i].value != 1) continue;
+            deadline = 0;
+            if (help) {
+                help = 0;
+                dirty = 1;
+                continue;
+            }
             if (ev[i].code == KEY_VOLUMEUP_) {
                 sel = (sel + N_ITEMS - 1) % N_ITEMS;
                 g_notice = "";

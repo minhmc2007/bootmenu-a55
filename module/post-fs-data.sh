@@ -6,7 +6,7 @@ MODDIR=${0%/*}
 
 # config
 TIMEOUT=300
-SOFT_TIMEOUT=20
+SOFT_TIMEOUT=300
 TITLE_TEXT="Android Boot Menu"
 FAILSAFE=1
 
@@ -19,10 +19,9 @@ case "$TIMEOUT" in ''|*[!0-9]*) TIMEOUT=300 ;; esac
 [ "$TIMEOUT" -gt 3600 ] && TIMEOUT=3600
 
 # soft / userspace reboot
-# KernelSU's soft reboot stops the framework, runs post-fs-data again and
-# waits 35 s for this stage before starting services. A cold boot reaches
-# post-fs-data seconds after the kernel starts, so uptime over 60 s also
-# marks a soft reboot. Keep the menu inside that budget.
+# KernelSU's soft reboot stops the framework and runs post-fs-data again.
+# A cold boot reaches post-fs-data seconds after the kernel starts, so
+# uptime over 60 s also marks a soft reboot.
 SOFT=0
 [ -f "$MODDIR/.soft-reboot" ] && SOFT=1
 rm -f "$MODDIR/.soft-reboot"
@@ -32,7 +31,7 @@ case "$UPTIME" in ''|*[!0-9]*) UPTIME=0 ;; esac
 
 MENU_TIMEOUT=$TIMEOUT
 if [ "$SOFT" = "1" ]; then
-    case "$SOFT_TIMEOUT" in ''|*[!0-9]*) SOFT_TIMEOUT=20 ;; esac
+    case "$SOFT_TIMEOUT" in ''|*[!0-9]*) SOFT_TIMEOUT=$TIMEOUT ;; esac
     [ "$SOFT_TIMEOUT" -lt 5 ] && SOFT_TIMEOUT=5
     MENU_TIMEOUT=$SOFT_TIMEOUT
     [ "$MENU_TIMEOUT" -gt "$TIMEOUT" ] && MENU_TIMEOUT=$TIMEOUT
@@ -165,9 +164,10 @@ else
         fi
     done
 
-    # Outer watchdog in case the menu hangs.
+    # Outer watchdog in case the menu hangs. The menu has its own timeout;
+    # this only bounds the console and a stuck binary.
+    FORCE_KILL=$((TIMEOUT + 3600))
     if [ "$SOFT" = "1" ]; then
-        FORCE_KILL=$((MENU_TIMEOUT + 10))
         SOFTARG=--soft
         (
             dump_drm_state() {
@@ -183,8 +183,22 @@ else
             dump_drm_state 8
         ) &
     else
-        FORCE_KILL=$((MENU_TIMEOUT + 60))
         SOFTARG=
+    fi
+    # A soft reboot stops system_server, whose watchdog thread is what keeps
+    # /dev/watchdog1 (softdog, 100 s) alive. The timer stays armed after the
+    # fd closes, so the menu must pet it while init is blocked here.
+    WD_PID=
+    if [ "$SOFT" = "1" ] && [ -c /dev/watchdog1 ]; then
+        (
+            exec 2>/dev/null 9>/dev/watchdog1 || exit 0
+            while :; do
+                printf x >&9 || exit 0
+                sleep 10
+            done
+        ) &
+        WD_PID=$!
+        log "watchdog: petting /dev/watchdog1 (pid $WD_PID)"
     fi
     timeout -k 5 "$FORCE_KILL" "$BIN" \
         --timeout "$MENU_TIMEOUT" \
@@ -192,6 +206,10 @@ else
         --title "$TITLE_TEXT" \
         --log "$RUNLOG"
     RC=$?
+    if [ -n "$WD_PID" ]; then
+        kill "$WD_PID" 2>/dev/null
+        log "watchdog: stopped petting /dev/watchdog1"
+    fi
     restore_composer
     case "$RC" in
         0)   log "menu: POWER key received - continuing boot" ;;
