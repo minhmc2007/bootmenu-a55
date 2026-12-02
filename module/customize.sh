@@ -19,6 +19,28 @@ if [ "$ARCH" != "aarch64" ]; then
 fi
 ui_print "- arch: aarch64 OK"
 
+# Alpine rootfs lives on /data, not in the module dir: it survives module
+# updates and is writable. The tarball is only an installer payload.
+ALPINE_TARBALL="$MODPATH/alpine/alpine-minirootfs-3.22.8-aarch64.tar.gz"
+ALPINE_DIR=/data/local/alpine
+if [ -f "$ALPINE_DIR/bin/busybox" ]; then
+    ui_print "- alpine: existing rootfs kept at $ALPINE_DIR"
+elif [ -f "$ALPINE_TARBALL" ]; then
+    ui_print "- alpine: extracting minirootfs to $ALPINE_DIR"
+    mkdir -p "$ALPINE_DIR"
+    if tar -xzf "$ALPINE_TARBALL" -C "$ALPINE_DIR"; then
+        if [ -f "$ALPINE_DIR/bin/busybox" ]; then
+            ui_print "- alpine: rootfs ready"
+        else
+            ui_print "  ! alpine: extraction incomplete"
+        fi
+    else
+        ui_print "  ! alpine: extraction failed - the menu shows Alpine as not installed"
+    fi
+else
+    ui_print "  ! alpine: tarball missing from the module - Alpine not installed"
+fi
+
 if [ -n "$KSU" ] || [ -n "$KSU_VER" ]; then
     ui_print "- root: KernelSU ${KSU_VER} (magic mount active)"
 elif [ -n "$MAGISK_VER" ] || [ -n "$MAGISK_VER_CODE" ]; then
@@ -65,11 +87,12 @@ fi
 
 # Use chmod: not every manager provides set_perm.
 chmod 755 "$MODPATH" 2>/dev/null
-chmod 755 "$MODPATH/bin" "$MODPATH/bin/bootmenu" "$MODPATH/src" 2>/dev/null
+chmod 755 "$MODPATH/bin" "$MODPATH/bin/bootmenu" "$MODPATH/src" "$MODPATH/alpine" 2>/dev/null
 for F in post-fs-data.sh emulated-soft-reboot.sh service.sh boot-completed.sh action.sh uninstall.sh; do
     chmod 755 "$MODPATH/$F" 2>/dev/null
 done
 chmod 644 "$MODPATH/module.prop" "$MODPATH/config" "$MODPATH/README.md" 2>/dev/null
+chmod 644 "$MODPATH/alpine/"*.tar.gz 2>/dev/null
 mkdir -p "$MODPATH/logs"
 chmod 755 "$MODPATH/logs" 2>/dev/null
 chmod 644 "$MODPATH/system/etc/bootmenu/README.txt" 2>/dev/null
@@ -78,16 +101,17 @@ ui_print "- systemless: the /system partition is NEVER modified."
 ui_print "  system/etc/bootmenu/ is only overlaid via magic mount."
 
 TIMEOUT=300
-STATUS_TEXT="Success"
-MESSAGE_TEXT="Press POWER button to continue booting process"
+TITLE_TEXT="Android Boot Menu"
 [ -f "$MODPATH/config" ] && . "$MODPATH/config"
 case "$TIMEOUT" in ''|*[!0-9]*) TIMEOUT=300 ;; esac
 
 ui_print " "
 ui_print "- installed. On the next boot the phone will show:"
-ui_print "      $STATUS_TEXT"
-ui_print "      $MESSAGE_TEXT"
-ui_print "- auto-continues after ${TIMEOUT} s (config file: TIMEOUT)"
+ui_print "      $TITLE_TEXT"
+ui_print "      Android / Alpine Linux"
+ui_print "- VOL +/- selects, POWER confirms."
+ui_print "- In the Alpine console, hold VOL+ and VOL- to return to the menu."
+ui_print "- Android auto-continues after ${TIMEOUT} s (config file: TIMEOUT)."
 ui_print "- full log: /sdcard/boot.log"
 ui_print " "
 ui_print "- NOTE: remove/disable the module in the root manager app"

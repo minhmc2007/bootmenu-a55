@@ -7,18 +7,17 @@ runtime dependencies on the phone.
 
 ```bash
 aarch64-linux-gnu-gcc -static -Os -s \
-    module/src/bootmenu.c -lm -o module/bin/bootmenu
+    module/src/bootmenu.c -o module/bin/bootmenu
 ```
 
-`-lm` is required (`sqrt` in the glyph scaling). Any aarch64 toolchain that
-can link statically works.
+Any aarch64 toolchain that can link statically works.
 
 ## Render test on the host
 
 No device needed. Writes a PPM of the menu at 1080x2340:
 
 ```bash
-gcc -O2 module/src/bootmenu.c -lm -o bootmenu-host
+gcc -O2 module/src/bootmenu.c -o bootmenu-host
 ./bootmenu-host --test 1080x2340 out.ppm
 ```
 
@@ -57,9 +56,10 @@ module/                  module root (flashable zip root)
   action.sh              Action button in the manager app
   uninstall.sh           cleanup
   config                 TIMEOUT / texts / failsafe switch
-  src/bootmenu.c         C program (DRM/fbdev render + power key)
+  src/bootmenu.c         C program (DRM/fbdev render, menu, Alpine console)
   src/font.h             generated 1bpp bitmap font (see gen_font.py)
   bin/bootmenu           compiled static aarch64 binary
+  alpine/*.tar.gz        bundled Alpine minirootfs, extracted by customize.sh
   system/etc/bootmenu/   magic-mount overlay (marker only)
 build/                   build and test scripts
 docs/                    how it works, soft reboot

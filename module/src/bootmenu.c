@@ -1,5 +1,5 @@
 /*
- * Menu display and KEY_POWER wait for post-fs-data, before zygote exists.
+ * Boot menu and Alpine console for the pre-zygote stage.
  * DRM dumb buffer first, fbdev as fallback.
  */
 
@@ -17,20 +17,27 @@
 #include <dirent.h>
 #include <time.h>
 #include <signal.h>
+#include <limits.h>
+#include <sched.h>
+#include <termios.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
+#include <sys/utsname.h>
+#include <sys/wait.h>
 
 #include "font.h"
 
-#define DEF_TITLE    "OneUI 9 Boot Menu"
-#define DEF_STATUS   "Success"
-#define DEF_MESSAGE  "Press POWER button to continue booting process"
+#define DEF_TITLE    "Android Boot Menu"
+#define DEF_ALPINE   "/data/local/alpine"
 #define DEF_TIMEOUT  300
 
-#define EV_KEY_       0x01
-#define KEY_POWER_    116
-#define KEY_MAX_BITS  96              /* (KEY_MAX+7)/8 = 96 */
+#define EV_KEY_          0x01
+#define KEY_VOLUMEDOWN_  114
+#define KEY_VOLUMEUP_    115
+#define KEY_POWER_       116
+#define KEY_MAX_BITS     96
 
 #define COL_BG      0x050708
 #define COL_PANEL   0x0c1116
@@ -38,6 +45,11 @@
 #define COL_GREEN_D 0x1f5c3a
 #define COL_WHITE   0xf0f0f0
 #define COL_DIM     0x8a929c
+#define COL_SEL     0x14261c
+#define COL_RED     0xd05050
+
+#define TERM_MAX_COLS 200
+#define TERM_MAX_ROWS 120
 
 /* linux ABI structures (self-defined, no kernel headers) */
 
@@ -203,61 +215,12 @@ static void cnv_fill(canvas *c, uint32_t rgb)
     for (size_t i = 0; i < n; i++) c->px[i] = rgb;
 }
 
-static void cnv_blend(canvas *c, int x, int y, uint32_t rgb, int cov)
-{
-    if (x < 0 || y < 0 || x >= c->w || y >= c->h || cov <= 0) return;
-    if (cov > 255) cov = 255;
-    uint32_t dst = c->px[y * (size_t)c->w + x];
-    int dr = (dst >> 16) & 0xff, dg = (dst >> 8) & 0xff, db = dst & 0xff;
-    int sr = (rgb >> 16) & 0xff, sg = (rgb >> 8) & 0xff, sb = rgb & 0xff;
-    int a = cov, ia = 255 - cov;
-    uint32_t r = (uint32_t)((dr * ia + sr * a) / 255);
-    uint32_t g = (uint32_t)((dg * ia + sg * a) / 255);
-    uint32_t b = (uint32_t)((db * ia + sb * a) / 255);
-    c->px[y * (size_t)c->w + x] = (r << 16) | (g << 8) | b;
-}
-
 static void cnv_rect(canvas *c, int x, int y, int w, int h, uint32_t rgb)
 {
     for (int j = y; j < y + h; j++)
         for (int i = x; i < x + w; i++)
             if (i >= 0 && j >= 0 && i < c->w && j < c->h)
                 c->px[j * (size_t)c->w + i] = rgb;
-}
-
-static double seg_dist(double x, double y, double ax, double ay, double bx, double by)
-{
-    double dx = bx - ax, dy = by - ay;
-    double t = ((x - ax) * dx + (y - ay) * dy) / (dx * dx + dy * dy);
-    if (t < 0) t = 0;
-    if (t > 1) t = 1;
-    double px_ = ax + t * dx, py_ = ay + t * dy;
-    double ex = x - px_, ey = y - py_;
-    return sqrt(ex * ex + ey * ey);
-}
-
-static void cnv_line(canvas *c, double ax, double ay, double bx, double by,
-                     double halfw, uint32_t rgb)
-{
-    int pad = (int)halfw + 3;
-    int x0 = (int)(ax < bx ? ax : bx) - pad, x1 = (int)(ax > bx ? ax : bx) + pad;
-    int y0 = (int)(ay < by ? ay : by) - pad, y1 = (int)(ay > by ? ay : by) + pad;
-    for (int y = y0; y <= y1; y++)
-        for (int x = x0; x <= x1; x++) {
-            double d = seg_dist(x + 0.5, y + 0.5, ax, ay, bx, by);
-            double cov = halfw - d + 0.5;
-            if (cov > 0) cnv_blend(c, x, y, rgb, (int)(cov * 255.0 + 0.5));
-        }
-}
-
-static void cnv_ring(canvas *c, int cx, int cy, double r, double halfw, uint32_t rgb)
-{
-    for (int y = (int)(cy - r - halfw - 2); y <= (int)(cy + r + halfw + 2); y++)
-        for (int x = (int)(cx - r - halfw - 2); x <= (int)(cx + r + halfw + 2); x++) {
-            double d = seg_dist(x + 0.5, y + 0.5, cx, cy, cx + 0.001, cy);
-            double cov = halfw - fabs(d - r) + 0.5;
-            if (cov > 0) cnv_blend(c, x, y, rgb, (int)(cov * 255.0 + 0.5));
-        }
 }
 
 static int text_w(int scale, const char *s)
@@ -270,22 +233,27 @@ static int text_w(int scale, const char *s)
     return w;
 }
 
+static void cnv_char(canvas *c, int x, int y, int scale, uint32_t rgb, unsigned ch)
+{
+    if (ch < BM_FONT_FIRST || ch >= BM_FONT_FIRST + BM_FONT_N) return;
+    const unsigned char *g = bm_font[ch - BM_FONT_FIRST];
+    int gw = g[0];
+    for (int gy = 0; gy < BM_FONT_H; gy++) {
+        const unsigned char *row = g + 2 + gy * BM_FONT_ROW_BYTES;
+        for (int gx = 0; gx < gw && gx < 24; gx++)
+            if (row[gx >> 3] & (0x80 >> (gx & 7)))
+                cnv_rect(c, x + gx * scale, y + gy * scale, scale, scale, rgb);
+    }
+}
+
 static void cnv_text(canvas *c, int x, int y, int scale, uint32_t rgb, const char *s)
 {
     int cx = x;
     for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
         unsigned ch = *p;
         if (ch < BM_FONT_FIRST || ch >= BM_FONT_FIRST + BM_FONT_N) continue;
-        const unsigned char *g = bm_font[ch - BM_FONT_FIRST];
-        int gw = g[0];
-        for (int gy = 0; gy < BM_FONT_H; gy++) {
-            const unsigned char *row = g + 2 + gy * BM_FONT_ROW_BYTES;
-            for (int gx = 0; gx < gw && gx < 24; gx++) {
-                if (row[gx >> 3] & (0x80 >> (gx & 7)))
-                    cnv_rect(c, cx + gx * scale, y + gy * scale, scale, scale, rgb);
-            }
-        }
-        cx += g[1] * scale;
+        cnv_char(c, cx, y, scale, rgb, ch);
+        cx += bm_font[ch - BM_FONT_FIRST][1] * scale;
     }
 }
 
@@ -295,103 +263,40 @@ static void cnv_text_center(canvas *c, int y, int scale, uint32_t rgb, const cha
 }
 
 static const char *g_title = DEF_TITLE;
-static const char *g_status = DEF_STATUS;
-static const char *g_message = DEF_MESSAGE;
-static const char *g_info = "";
-static int g_accepted = 0;
+static const char *g_alpine_root = DEF_ALPINE;
+static const char *g_vibepath = "/sys/class/timed_output/vibrator/enable";
+static const char *g_notice = "";
+static char g_notice_buf[PATH_MAX + 48];
 static int g_soft = 0;
+static int g_alpine_ok = 0;
+static char g_kernel[128] = "";
+static char g_ram[64] = "";
 
-static int pick_scale(int w, int h)
+static void alpine_check(void)
 {
-    int s = 1;
-    while ((long)BM_FONT_H * s * 8 < h / 6 && (long)14 * s * 30 < w / 2) s++;
-    if (s > 8) s = 8;
-    return s;
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/bin/busybox", g_alpine_root);
+    g_alpine_ok = access(path, F_OK) == 0;
 }
 
-static void wrap(const char *msg, int maxw, int scale, char out[][128], int maxlines, int *nlines)
+static void read_sysinfo(void)
 {
-    *nlines = 0;
-    const char *p = msg;
-    while (*p && *nlines < maxlines) {
-        char line[128];
-        line[0] = 0;
-        while (*p) {
-            while (*p == ' ') p++;
-            if (!*p) break;
-            size_t wlen = 0;
-            while (p[wlen] && p[wlen] != ' ') wlen++;
-            char word[96];
-            if (wlen > sizeof(word) - 1) wlen = sizeof(word) - 1;
-            memcpy(word, p, wlen);
-            word[wlen] = 0;
-            int wl = text_w(scale, word);
-            int cur = line[0] ? text_w(scale, line) + text_w(scale, " ") : 0;
-            if (line[0] && cur + wl > maxw) break;
-            if (line[0]) strcat(line, " ");
-            strncat(line, word, sizeof(line) - strlen(line) - 1);
-            p += wlen;
-        }
-        if (!line[0]) break;
-        strncpy(out[*nlines], line, 127);
-        out[*nlines][127] = 0;
-        (*nlines)++;
+    struct utsname u;
+    if (uname(&u) == 0)
+        snprintf(g_kernel, sizeof(g_kernel), "%s", u.release);
+
+    FILE *f = fopen("/proc/meminfo", "r");
+    if (!f) return;
+    char line[128];
+    long long total = 0, avail = 0;
+    while (fgets(line, sizeof(line), f)) {
+        if (sscanf(line, "MemTotal: %lld kB", &total) == 1) continue;
+        if (sscanf(line, "MemAvailable: %lld kB", &avail) == 1) continue;
     }
-}
-
-static void render_frame(canvas *c, int seconds_left)
-{
-    int W = c->w, H = c->h;
-    int s = pick_scale(W, H);
-    int glyph_h = BM_FONT_H * s;
-
-    cnv_fill(c, COL_BG);
-
-    cnv_rect(c, 0, 0, W, 3, COL_PANEL);
-    cnv_rect(c, 0, H - 3, W, 3, COL_PANEL);
-
-    cnv_text_center(c, H / 14, s, COL_DIM, g_title);
-    if (g_info[0])
-        cnv_text_center(c, H / 14 + glyph_h + s * 4, s > 2 ? s - 1 : s, COL_DIM, g_info);
-
-    int cy = (int)(H * 0.34);
-    int r = (int)(glyph_h * 2.6);
-    if (r < 48) r = 48;
-    if (r > W / 4) r = W / 4;
-    for (int y = cy - r; y <= cy + r; y++)
-        for (int x = (W / 2) - r; x <= (W / 2) + r; x++) {
-            double d = seg_dist(x + 0.5, y + 0.5, W / 2, cy, W / 2 + 0.001, cy);
-            if (d < r * 0.92) cnv_blend(c, x, y, COL_GREEN_D, 235);
-        }
-    cnv_ring(c, W / 2, cy, r * 0.92, 3.0 * s, COL_GREEN);
-    double t = r * 0.10;
-    cnv_line(c, W / 2 - r * 0.42, cy + r * 0.02, W / 2 - r * 0.10, cy + r * 0.34, t, COL_GREEN);
-    cnv_line(c, W / 2 - r * 0.10, cy + r * 0.34, W / 2 + r * 0.48, cy - r * 0.30, t, COL_GREEN);
-
-    int st_s = s * 2;
-    cnv_text_center(c, cy + r + glyph_h, st_s, COL_GREEN, g_status);
-
-    int sy = cy + r + glyph_h + st_s * BM_FONT_H + glyph_h / 2;
-    cnv_rect(c, W / 2 - W * 28 / 100, sy, W * 56 / 100, 2 * s, 0x30363d);
-
-    char lines[6][128];
-    int nlines = 0;
-    wrap(g_message, (int)(W * 0.86), s, lines, 6, &nlines);
-    int my = sy + glyph_h;
-    for (int i = 0; i < nlines; i++)
-        cnv_text_center(c, my + i * (glyph_h + glyph_h / 2), s, COL_WHITE, lines[i]);
-
-    char buf[128];
-    int ky = my + nlines * (glyph_h + glyph_h / 2) + glyph_h / 2;
-    if (g_accepted)
-        cnv_text_center(c, ky, s, COL_GREEN, "Power key received - continuing boot...");
-    else {
-        snprintf(buf, sizeof(buf), "auto-continue in %d s", seconds_left);
-        cnv_text_center(c, ky, s, COL_DIM, buf);
-    }
-
-    cnv_text_center(c, H - (int)(glyph_h * 2.6), s > 2 ? s - 1 : s, COL_DIM,
-                    "KernelSU module  |  log: /sdcard/boot.log");
+    fclose(f);
+    if (total > 0)
+        snprintf(g_ram, sizeof(g_ram), "RAM %lld / %lld MB",
+                 (total - avail) / 1024, total / 1024);
 }
 
 typedef struct display {
@@ -927,6 +832,15 @@ static struct pollfd g_kfds[MAX_KEYS];
 static int g_kfd_ids[MAX_KEYS];
 static char g_kdev_names[MAX_KEYS][64];
 static int g_nkeys = 0;
+static int g_vol_up = 0;
+static int g_vol_down = 0;
+
+struct key_event { int code, value; };
+
+static int key_present(const unsigned char *bits, int code)
+{
+    return bits[code / 8] & (1u << (code % 8));
+}
 
 static int input_scan(void)
 {
@@ -938,9 +852,9 @@ static int input_scan(void)
     struct dirent *de;
     while ((de = readdir(d)) && g_nkeys < MAX_KEYS) {
         if (strncmp(de->d_name, "event", 5) != 0) continue;
-        char path[64];
+        char path[280];
         snprintf(path, sizeof(path), "/dev/input/%s", de->d_name);
-        int fd = open(path, O_RDONLY | O_NONBLOCK);
+        int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
         if (fd < 0) continue;
         unsigned char keybits[KEY_MAX_BITS];
         memset(keybits, 0, sizeof(keybits));
@@ -948,12 +862,15 @@ static int input_scan(void)
             close(fd);
             continue;
         }
-        int byte = KEY_POWER_ / 8, bit = KEY_POWER_ % 8;
-        if (!(keybits[byte] & (1u << bit))) { close(fd); continue; }
+        int has_power = key_present(keybits, KEY_POWER_);
+        int has_up = key_present(keybits, KEY_VOLUMEUP_);
+        int has_down = key_present(keybits, KEY_VOLUMEDOWN_);
+        if (!has_power && !has_up && !has_down) { close(fd); continue; }
         char name[64] = "?";
         if (ioctl(fd, _IOC(_IOC_READ, 'E', 0x06, sizeof(name) - 1), name) < 0)
             name[0] = '?', name[1] = 0;
-        bm_log("input: %s (%s) has KEY_POWER - watching", path, name);
+        bm_log("input: %s (%s) power=%d volup=%d voldown=%d - watching",
+               path, name, has_power, has_up, has_down);
         g_kfds[g_nkeys].fd = fd;
         g_kfds[g_nkeys].events = POLLIN;
         g_kfd_ids[g_nkeys] = fd;
@@ -961,28 +878,42 @@ static int input_scan(void)
         g_nkeys++;
     }
     closedir(d);
-    bm_log("input: %d KEY_POWER device(s)", g_nkeys);
+    bm_log("input: %d key device(s)", g_nkeys);
     return g_nkeys;
 }
 
-static int input_drain(void)
+static int input_drain(struct key_event *out, int max)
 {
     static struct bm_input_event evs[64];
-    int pressed = 0;
-    for (int i = 0; i < g_nkeys; i++) {
-        if (!(g_kfds[i].revents & POLLIN)) continue;
+    int n = 0;
+    for (int i = 0; i < g_nkeys && n < max; i++) {
         for (;;) {
             ssize_t r = read(g_kfd_ids[i], evs, sizeof(evs));
             if (r <= 0) break;
-            size_t n = (size_t)r / sizeof(struct bm_input_event);
-            for (size_t k = 0; k < n; k++) {
-                if (evs[k].type != EV_KEY_ || evs[k].code != KEY_POWER_) continue;
-                bm_log("input: KEY_POWER value=%d (%s)", evs[k].value, g_kdev_names[i]);
-                if (evs[k].value == 1) pressed = 1;
+            size_t cnt = (size_t)r / sizeof(struct bm_input_event);
+            for (size_t k = 0; k < cnt && n < max; k++) {
+                if (evs[k].type != EV_KEY_) continue;
+                if (evs[k].code != KEY_POWER_ &&
+                    evs[k].code != KEY_VOLUMEUP_ &&
+                    evs[k].code != KEY_VOLUMEDOWN_) continue;
+                if (evs[k].value != 2)
+                    bm_log("input: %s code=%d value=%d",
+                           g_kdev_names[i], evs[k].code, evs[k].value);
+                out[n].code = evs[k].code;
+                out[n].value = evs[k].value;
+                n++;
             }
         }
     }
-    return pressed;
+    return n;
+}
+
+static void track_volume(const struct key_event *e)
+{
+    if (e->code == KEY_VOLUMEUP_)
+        g_vol_up = e->value ? 1 : 0;
+    else if (e->code == KEY_VOLUMEDOWN_)
+        g_vol_down = e->value ? 1 : 0;
 }
 
 static void buzz(const char *path)
@@ -999,8 +930,488 @@ static void buzz(const char *path)
     bm_log("vibe: haptic ack sent (%s)", path);
 }
 
+static int ui_scale(int w)
+{
+    int s = w / 420;
+    if (s < 1) s = 1;
+    if (s > 4) s = 4;
+    return s;
+}
+
+static const char *g_items[] = { "Android", "Alpine Linux" };
+#define N_ITEMS ((int)(sizeof(g_items) / sizeof(g_items[0])))
+
+static void render_menu(canvas *c, int sel, int seconds_left)
+{
+    int W = c->w, H = c->h;
+    int s = ui_scale(W);
+    int ts = s + 1;
+    int gh = BM_FONT_H * s;
+    int tgh = BM_FONT_H * ts;
+
+    cnv_fill(c, COL_BG);
+    cnv_rect(c, 0, 0, W, 3, COL_PANEL);
+    cnv_rect(c, 0, H - 3, W, 3, COL_PANEL);
+
+    int y = H / 16;
+    cnv_text_center(c, y, ts, COL_WHITE, g_title);
+    y += tgh + gh / 2;
+    if (g_kernel[0]) {
+        cnv_text_center(c, y, s, COL_DIM, g_kernel);
+        y += gh + gh / 4;
+    }
+    if (g_ram[0])
+        cnv_text_center(c, y, s, COL_DIM, g_ram);
+
+    int row_h = tgh + tgh / 2;
+    int box_w = W * 76 / 100;
+    int box_x = (W - box_w) / 2;
+    int list_y = H * 38 / 100;
+    for (int i = 0; i < N_ITEMS; i++) {
+        int ry = list_y + i * row_h;
+        if (i == sel) {
+            cnv_rect(c, box_x, ry, box_w, row_h - s * 4, COL_SEL);
+            cnv_rect(c, box_x, ry, 4 * s, row_h - s * 4, COL_GREEN);
+        }
+        int tw = text_w(ts, g_items[i]);
+        uint32_t col = i == sel ? COL_GREEN : COL_DIM;
+        if (i == 1 && !g_alpine_ok)
+            col = COL_RED;
+        cnv_text(c, (W - tw) / 2, ry + (row_h - s * 4 - tgh) / 2, ts, col, g_items[i]);
+    }
+
+    int fy = H - H / 8;
+    cnv_text_center(c, fy, s, COL_DIM, "VOL +/-  select     POWER  ok");
+    char buf[128];
+    if (seconds_left >= 0) {
+        snprintf(buf, sizeof(buf), "auto Android in %d s", seconds_left);
+        cnv_text_center(c, fy + gh + gh / 2, s, COL_DIM, buf);
+    }
+    if (g_notice[0])
+        cnv_text_center(c, fy - gh - gh / 2, s, COL_RED, g_notice);
+}
+
+typedef struct {
+    int cols, rows, scale;
+    int cx, cy;
+    char cell[TERM_MAX_ROWS][TERM_MAX_COLS];
+    int esc, priv, nparam, param[8];
+    int dirty;
+} term;
+
+static void term_init(term *t, int cols, int rows, int scale)
+{
+    memset(t, 0, sizeof(*t));
+    t->cols = cols;
+    t->rows = rows;
+    t->scale = scale;
+    for (int y = 0; y < rows; y++)
+        memset(t->cell[y], ' ', (size_t)cols);
+    t->dirty = 1;
+}
+
+static void term_scroll(term *t)
+{
+    for (int y = 1; y < t->rows; y++)
+        memcpy(t->cell[y - 1], t->cell[y], (size_t)t->cols);
+    memset(t->cell[t->rows - 1], ' ', (size_t)t->cols);
+    t->cy = t->rows - 1;
+    t->dirty = 1;
+}
+
+static void term_put(term *t, unsigned ch)
+{
+    if (t->cx >= t->cols) {
+        t->cx = 0;
+        t->cy++;
+        if (t->cy >= t->rows) term_scroll(t);
+    }
+    t->cell[t->cy][t->cx++] = (char)ch;
+    t->dirty = 1;
+}
+
+static void term_nl(term *t)
+{
+    t->cy++;
+    if (t->cy >= t->rows) term_scroll(t);
+    t->dirty = 1;
+}
+
+static void term_erase_line(term *t, int mode)
+{
+    if (mode == 2) {
+        memset(t->cell[t->cy], ' ', (size_t)t->cols);
+    } else if (mode == 1) {
+        int n = t->cx + 1;
+        if (n > t->cols) n = t->cols;
+        memset(t->cell[t->cy], ' ', (size_t)n);
+    } else {
+        int x = t->cx;
+        if (x < t->cols) memset(t->cell[t->cy] + x, ' ', (size_t)(t->cols - x));
+    }
+    t->dirty = 1;
+}
+
+static void term_erase_display(term *t, int mode)
+{
+    if (mode == 2) {
+        for (int y = 0; y < t->rows; y++)
+            memset(t->cell[y], ' ', (size_t)t->cols);
+        t->cx = t->cy = 0;
+    } else if (mode == 1) {
+        for (int y = 0; y < t->cy; y++)
+            memset(t->cell[y], ' ', (size_t)t->cols);
+        term_erase_line(t, 1);
+    } else {
+        term_erase_line(t, 0);
+        for (int y = t->cy + 1; y < t->rows; y++)
+            memset(t->cell[y], ' ', (size_t)t->cols);
+    }
+    t->dirty = 1;
+}
+
+static int term_arg(term *t, int i, int def)
+{
+    if (i > t->nparam || t->param[i] == 0) return def;
+    return t->param[i];
+}
+
+static void term_csi(term *t, char f)
+{
+    int n = term_arg(t, 0, 1);
+    switch (f) {
+    case 'A': t->cy -= n; if (t->cy < 0) t->cy = 0; break;
+    case 'B': t->cy += n; if (t->cy >= t->rows) t->cy = t->rows - 1; break;
+    case 'C': t->cx += n; if (t->cx >= t->cols) t->cx = t->cols - 1; break;
+    case 'D': t->cx -= n; if (t->cx < 0) t->cx = 0; break;
+    case 'G':
+        t->cx = n - 1;
+        if (t->cx < 0) t->cx = 0;
+        if (t->cx >= t->cols) t->cx = t->cols - 1;
+        break;
+    case 'd':
+        t->cy = n - 1;
+        if (t->cy < 0) t->cy = 0;
+        if (t->cy >= t->rows) t->cy = t->rows - 1;
+        break;
+    case 'H': case 'f': {
+        int r = term_arg(t, 0, 1), col = term_arg(t, 1, 1);
+        t->cy = r - 1;
+        t->cx = col - 1;
+        if (t->cy < 0) t->cy = 0;
+        if (t->cy >= t->rows) t->cy = t->rows - 1;
+        if (t->cx < 0) t->cx = 0;
+        if (t->cx >= t->cols) t->cx = t->cols - 1;
+        break;
+    }
+    case 'J': term_erase_display(t, t->param[0]); break;
+    case 'K': term_erase_line(t, t->param[0]); break;
+    default: break;
+    }
+    t->dirty = 1;
+}
+
+static void term_feed(term *t, const unsigned char *p, size_t n)
+{
+    for (size_t i = 0; i < n; i++) {
+        unsigned char b = p[i];
+
+        if (t->esc == 2) {
+            if (b >= '0' && b <= '9') {
+                if (t->nparam < 7)
+                    t->param[t->nparam] = t->param[t->nparam] * 10 + (b - '0');
+            } else if (b == ';') {
+                if (t->nparam < 7) {
+                    t->nparam++;
+                    t->param[t->nparam] = 0;
+                }
+            } else if (b == '?') {
+                t->priv = 1;
+            } else if (b >= 0x40 && b <= 0x7e) {
+                if (!t->priv) term_csi(t, (char)b);
+                t->esc = 0;
+            } else if (b == 0x1b) {
+                t->esc = 1;
+            }
+            continue;
+        }
+        if (t->esc == 3) {
+            if (b == 0x07) t->esc = 0;
+            else if (b == 0x1b) t->esc = 4;
+            continue;
+        }
+        if (t->esc == 4) { t->esc = 0; continue; }
+        if (t->esc == 1) {
+            if (b == '[') {
+                t->esc = 2;
+                t->priv = 0;
+                t->nparam = 0;
+                memset(t->param, 0, sizeof(t->param));
+            } else if (b == ']') {
+                t->esc = 3;
+            } else {
+                t->esc = 0;
+            }
+            continue;
+        }
+
+        if (b == 0x1b) { t->esc = 1; continue; }
+        if (b == '\n') { term_nl(t); continue; }
+        if (b == '\r') { t->cx = 0; t->dirty = 1; continue; }
+        if (b == '\b') { if (t->cx > 0) t->cx--; t->dirty = 1; continue; }
+        if (b == '\t') {
+            t->cx = (t->cx / 8 + 1) * 8;
+            if (t->cx >= t->cols) t->cx = t->cols - 1;
+            t->dirty = 1;
+            continue;
+        }
+        if (b == '\a') continue;
+        if (b >= 0x20 && b <= 0x7e) term_put(t, b);
+    }
+}
+
+static void render_term(canvas *c, term *t)
+{
+    int cw = 14 * t->scale;
+    int ch = BM_FONT_H * t->scale;
+
+    cnv_fill(c, 0x000000);
+    for (int y = 0; y < t->rows; y++)
+        for (int x = 0; x < t->cols; x++) {
+            unsigned char g = (unsigned char)t->cell[y][x];
+            if (g == ' ') continue;
+            cnv_char(c, x * cw, y * ch, t->scale, COL_WHITE, g);
+        }
+    if (t->cx < t->cols && t->cy < t->rows)
+        cnv_rect(c, t->cx * cw, t->cy * ch + ch - 2 * t->scale,
+                 cw, 2 * t->scale, COL_GREEN);
+}
+
+static int alpine_mounts(const char *root)
+{
+    if (unshare(CLONE_NEWNS) < 0)
+        return 0;
+    mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL);
+
+    char p[PATH_MAX];
+    snprintf(p, sizeof(p), "%s/proc", root);
+    mount("proc", p, "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL);
+    snprintf(p, sizeof(p), "%s/sys", root);
+    mount("/sys", p, NULL, MS_BIND | MS_REC, NULL);
+    snprintf(p, sizeof(p), "%s/dev", root);
+    mount("/dev", p, NULL, MS_BIND | MS_REC, NULL);
+    snprintf(p, sizeof(p), "%s/tmp", root);
+    mount("tmpfs", p, "tmpfs", MS_NOSUID | MS_NODEV, "mode=1777");
+    return 1;
+}
+
+static int alpine_console(canvas *c)
+{
+    char path[PATH_MAX];
+    struct stat st;
+    snprintf(path, sizeof(path), "%s/bin/busybox", g_alpine_root);
+    if (stat(path, &st) < 0) {
+        snprintf(g_notice_buf, sizeof(g_notice_buf),
+                 "alpine root not found: %s", g_alpine_root);
+        g_notice = g_notice_buf;
+        bm_log("alpine: %s missing: %s", path, strerror(errno));
+        return 0;
+    }
+
+    int scale = 2;
+    int cols = 80, rows = 24;
+    if (g_disp.w > 0 && g_disp.h > 0) {
+        cols = g_disp.w / (14 * scale);
+        rows = g_disp.h / (BM_FONT_H * scale);
+        if (cols < 20) {
+            scale = 1;
+            cols = g_disp.w / 14;
+            rows = g_disp.h / BM_FONT_H;
+        }
+    }
+    if (cols > TERM_MAX_COLS) cols = TERM_MAX_COLS;
+    if (rows > TERM_MAX_ROWS) rows = TERM_MAX_ROWS;
+    if (cols < 1) cols = 1;
+    if (rows < 1) rows = 1;
+
+    int master = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
+    if (master < 0) {
+        bm_log("alpine: posix_openpt failed: %s", strerror(errno));
+        return 0;
+    }
+    if (grantpt(master) < 0 || unlockpt(master) < 0) {
+        bm_log("alpine: grantpt/unlockpt failed: %s", strerror(errno));
+        close(master);
+        return 0;
+    }
+    char *slave_name = ptsname(master);
+    if (!slave_name) {
+        bm_log("alpine: ptsname failed: %s", strerror(errno));
+        close(master);
+        return 0;
+    }
+    char slave[128];
+    snprintf(slave, sizeof(slave), "%s", slave_name);
+
+    struct winsize ws;
+    memset(&ws, 0, sizeof(ws));
+    ws.ws_col = (unsigned short)cols;
+    ws.ws_row = (unsigned short)rows;
+    ioctl(master, TIOCSWINSZ, &ws);
+
+    bm_log("alpine: console %dx%d, root %s", cols, rows, g_alpine_root);
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        bm_log("alpine: fork failed: %s", strerror(errno));
+        close(master);
+        return 0;
+    }
+    if (pid == 0) {
+        setsid();
+        int sfd = open(slave, O_RDWR);
+        if (sfd < 0) _exit(127);
+        ioctl(sfd, TIOCSCTTY, 0);
+        dup2(sfd, 0);
+        dup2(sfd, 1);
+        dup2(sfd, 2);
+        if (sfd > 2) close(sfd);
+        close(master);
+
+        if (!alpine_mounts(g_alpine_root))
+            bm_log("alpine: mount setup failed: %s", strerror(errno));
+        if (chroot(g_alpine_root) < 0) {
+            bm_log("alpine: chroot failed: %s", strerror(errno));
+            _exit(127);
+        }
+        chdir("/");
+        setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", 1);
+        setenv("HOME", "/root", 1);
+        setenv("TERM", "linux", 1);
+        execl("/bin/sh", "-sh", (char *)NULL);
+        _exit(127);
+    }
+
+    term t;
+    term_init(&t, cols, rows, scale);
+    int running = 1;
+    int status = 0;
+    char buf[4096];
+
+    while (running) {
+        struct pollfd pfds[1 + MAX_KEYS];
+        int np = 0;
+        pfds[np].fd = master;
+        pfds[np].events = POLLIN;
+        pfds[np].revents = 0;
+        np++;
+        for (int i = 0; i < g_nkeys; i++) {
+            pfds[np].fd = g_kfd_ids[i];
+            pfds[np].events = POLLIN;
+            pfds[np].revents = 0;
+            np++;
+        }
+
+        poll(pfds, (nfds_t)np, 30);
+        if (g_disp.type == 2) drm_keepalive();
+
+        if (pfds[0].revents & POLLIN) {
+            ssize_t n = read(master, buf, sizeof(buf));
+            if (n > 0)
+                term_feed(&t, (const unsigned char *)buf, (size_t)n);
+            else if (n == 0)
+                running = 0;
+        }
+
+        struct key_event ev[32];
+        int n = input_drain(ev, 32);
+        for (int i = 0; i < n; i++)
+            track_volume(&ev[i]);
+        if (g_vol_up && g_vol_down) {
+            bm_log("alpine: both volume keys held - back to menu");
+            running = 0;
+        }
+
+        if (waitpid(pid, &status, WNOHANG) == pid) {
+            bm_log("alpine: shell exited status=%d", status);
+            running = 0;
+        }
+
+        if (t.dirty && g_disp.type) {
+            render_term(c, &t);
+            disp_commit(c);
+            t.dirty = 0;
+        }
+    }
+
+    if (waitpid(pid, &status, WNOHANG) == 0) {
+        kill(-pid, SIGKILL);
+        waitpid(pid, &status, 0);
+    }
+    close(master);
+    g_vol_up = g_vol_down = 0;
+    return 1;
+}
+
+#define MENU_ANDROID 0
+#define MENU_ALPINE  1
+#define MENU_TIMEOUT 2
+
+static int menu_run(canvas *c, int timeout)
+{
+    int sel = 0;
+    int dirty = 1;
+    int last_left = -2;
+    time_t deadline = timeout > 0 ? time(NULL) + timeout : 0;
+
+    alpine_check();
+
+    for (;;) {
+        int left = deadline ? (int)(deadline - time(NULL)) : -1;
+        if (deadline && left <= 0)
+            return MENU_TIMEOUT;
+
+        if (g_disp.type && (dirty || left != last_left)) {
+            render_menu(c, sel, left);
+            disp_commit(c);
+            last_left = left;
+            dirty = 0;
+        }
+
+        poll(g_kfds, (nfds_t)g_nkeys, 30);
+        if (g_disp.type == 2) drm_keepalive();
+
+        struct key_event ev[32];
+        int n = input_drain(ev, 32);
+        for (int i = 0; i < n; i++) {
+            if (ev[i].value != 1) continue;
+            if (ev[i].code == KEY_VOLUMEUP_) {
+                sel = (sel + N_ITEMS - 1) % N_ITEMS;
+                g_notice = "";
+                buzz(g_vibepath);
+                dirty = 1;
+            } else if (ev[i].code == KEY_VOLUMEDOWN_) {
+                sel = (sel + 1) % N_ITEMS;
+                g_notice = "";
+                buzz(g_vibepath);
+                dirty = 1;
+            } else if (ev[i].code == KEY_POWER_) {
+                buzz(g_vibepath);
+                if (sel == 1 && !g_alpine_ok) {
+                    g_notice = "Alpine Linux is not installed";
+                    dirty = 1;
+                    continue;
+                }
+                bm_log("menu: selected %s", g_items[sel]);
+                return sel == 0 ? MENU_ANDROID : MENU_ALPINE;
+            }
+        }
+    }
+}
+
 static void on_signal(int sig)
 {
+    (void)sig;
     if (g_logfd >= 0) {
         const char msg[] = "signal: terminated by signal\n";
         ssize_t r = write(g_logfd, msg, sizeof(msg) - 1);
@@ -1012,26 +1423,23 @@ static void on_signal(int sig)
 static void usage(void)
 {
     fprintf(stderr,
-        "bootmenu - OneUI 9 Boot Menu (pre-zygote)\n"
+        "bootmenu - Android Boot Menu and Alpine console (pre-zygote)\n"
         "options:\n"
-        "  --timeout SEC   seconds to wait for the power key (default %d)\n"
+        "  --timeout SEC   seconds to wait on the first menu (default %d)\n"
         "  --title TEXT    menu title\n"
-        "  --status TEXT   big status line (default \"%s\")\n"
-        "  --message TEXT  instruction line (default \"%s\")\n"
-        "  --info TEXT     dim info line (device/OS)\n"
+        "  --alpine PATH   Alpine rootfs (default %s)\n"
         "  --log PATH      append log lines here\n"
         "  --fb PATH       framebuffer path (default /dev/graphics/fb0)\n"
         "  --vibe PATH     vibrator node (default /sys/class/timed_output/vibrator/enable)\n"
         "  --soft          soft/userspace reboot: force fbdev to become scanout\n"
-        "  --test WxH FILE render one frame to a PPM file and exit (host debugging)\n",
-        DEF_TIMEOUT, DEF_STATUS, DEF_MESSAGE);
+        "  --test WxH FILE render one menu frame to a PPM file and exit (host debugging)\n",
+        DEF_TIMEOUT, DEF_ALPINE);
 }
 
 int main(int argc, char **argv)
 {
     int timeout = DEF_TIMEOUT;
     const char *fbpath = "/dev/graphics/fb0";
-    const char *vibepath = "/sys/class/timed_output/vibrator/enable";
     const char *logpath = NULL;
     int have_test = 0;
     int test_w = 1080, test_h = 2340;
@@ -1040,12 +1448,10 @@ int main(int argc, char **argv)
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--timeout") && i + 1 < argc) timeout = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--title") && i + 1 < argc) g_title = argv[++i];
-        else if (!strcmp(argv[i], "--status") && i + 1 < argc) g_status = argv[++i];
-        else if (!strcmp(argv[i], "--message") && i + 1 < argc) g_message = argv[++i];
-        else if (!strcmp(argv[i], "--info") && i + 1 < argc) g_info = argv[++i];
+        else if (!strcmp(argv[i], "--alpine") && i + 1 < argc) g_alpine_root = argv[++i];
         else if (!strcmp(argv[i], "--log") && i + 1 < argc) logpath = argv[++i];
         else if (!strcmp(argv[i], "--fb") && i + 1 < argc) fbpath = argv[++i];
-        else if (!strcmp(argv[i], "--vibe") && i + 1 < argc) vibepath = argv[++i];
+        else if (!strcmp(argv[i], "--vibe") && i + 1 < argc) g_vibepath = argv[++i];
         else if (!strcmp(argv[i], "--soft")) g_soft = 1;
         else if (!strcmp(argv[i], "--test") && i + 2 < argc) {
             have_test = 1;
@@ -1066,6 +1472,7 @@ int main(int argc, char **argv)
 
     bm_log("bootmenu: start (pid %d, uid %d)", (int)getpid(), (int)getuid());
     if (g_soft) bm_log("bootmenu: soft/userspace reboot - taking display from the stopped framework");
+    read_sysinfo();
 
     if (have_test) {
         g_disp.type = 3;
@@ -1075,7 +1482,7 @@ int main(int argc, char **argv)
         canvas c = { g_disp.w, g_disp.h, NULL };
         c.px = calloc((size_t)c.w * c.h, 4);
         if (!c.px) { bm_log("oom"); return EXIT_FATAL; }
-        render_frame(&c, timeout);
+        render_menu(&c, 0, timeout);
         disp_commit(&c);
         free(c.px);
         bm_log("bootmenu: test mode done");
@@ -1100,67 +1507,42 @@ int main(int argc, char **argv)
     }
     bm_log("display: %s", have_disp ? (g_disp.type == 1 ? "fbdev" : "drm") : "UNAVAILABLE");
 
-    if (!input_scan()) {
-        bm_log("bootmenu: no KEY_POWER input device, failing open after notice");
-        if (have_disp) {
-            canvas c = { g_disp.w, g_disp.h, NULL };
-            c.px = calloc((size_t)c.w * c.h, 4);
-            if (c.px) {
-                g_message = "No POWER key device found - continuing in 10 s";
-                render_frame(&c, 10);
-                disp_commit(&c);
-                free(c.px);
-            }
-        }
-        sleep(10);
-        return EXIT_FAILOPEN;
-    }
-
     canvas c = { g_disp.w, g_disp.h, NULL };
     if (have_disp) {
         c.px = calloc((size_t)c.w * c.h, 4);
         if (!c.px) { bm_log("oom"); return EXIT_FATAL; }
     }
 
-    if (!have_disp)
-        bm_log("display: menu will run blind (waiting for power key anyway)");
-
-    time_t deadline = time(NULL) + timeout;
-    int last_left = -1;
-
-    for (;;) {
-        int left = (int)(deadline - time(NULL));
-        if (left <= 0) {
-            bm_log("bootmenu: timeout after %ds - continuing boot", timeout);
-            break;
-        }
-        if (have_disp && (left != last_left || last_left < 0)) {
-            last_left = left;
-            render_frame(&c, left);
+    if (!input_scan()) {
+        bm_log("bootmenu: no key input device, failing open after notice");
+        if (have_disp) {
+            g_notice = "No volume or power key device found";
+            render_menu(&c, 0, 10);
             disp_commit(&c);
         }
-        int r = poll(g_kfds, (nfds_t)g_nkeys, 30);
-        if (g_disp.type == 2)
-            drm_keepalive();
-        if (r > 0 && input_drain()) {
-            g_accepted = 1;
-            buzz(vibepath);
-            bm_log("bootmenu: POWER pressed - continuing boot");
-            if (have_disp) {
-                render_frame(&c, 0);
-                disp_commit(&c);
-            }
-            struct timespec ts = { 0, 600000000 };
-            nanosleep(&ts, NULL);
-            return EXIT_POWER;
-        }
-        if (r < 0 && errno != EINTR) {
-            bm_log("poll error: %s", strerror(errno));
-            break;
-        }
+        sleep(10);
+        free(c.px);
+        return EXIT_FAILOPEN;
     }
 
-    free(c.px);
-    bm_log("bootmenu: exit (timeout path)");
-    return EXIT_TIMEOUT;
+    if (!have_disp)
+        bm_log("display: menu will run blind (waiting for keys anyway)");
+
+    int first = 1;
+    for (;;) {
+        int r = menu_run(&c, first ? timeout : 0);
+        first = 0;
+        if (r == MENU_TIMEOUT) {
+            bm_log("bootmenu: timeout after %ds - continuing boot", timeout);
+            free(c.px);
+            return EXIT_TIMEOUT;
+        }
+        if (r == MENU_ANDROID) {
+            bm_log("bootmenu: Android selected - continuing boot");
+            free(c.px);
+            return EXIT_POWER;
+        }
+        g_notice = "";
+        alpine_console(&c);
+    }
 }

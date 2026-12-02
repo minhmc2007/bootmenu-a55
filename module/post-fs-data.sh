@@ -7,9 +7,7 @@ MODDIR=${0%/*}
 # config
 TIMEOUT=300
 SOFT_TIMEOUT=20
-TITLE_TEXT="OneUI 9 Boot Menu"
-STATUS_TEXT="Success"
-MESSAGE_TEXT="Press POWER button to continue booting process"
+TITLE_TEXT="Android Boot Menu"
 FAILSAFE=1
 
 if [ -f "$MODDIR/config" ]; then
@@ -99,12 +97,6 @@ if [ "$FAILSAFE" = "1" ]; then
     echo "$FAILS" > "$MODDIR/.failcount" 2>/dev/null
     log "failsafe: boot attempt $FAILS of 3 before auto-skip"
 fi
-
-# info line for the screen
-MODEL=$(getprop ro.product.model 2>/dev/null)
-REL=$(getprop ro.build.version.release 2>/dev/null)
-INFO="$MODEL  |  Android $REL"
-[ -n "$REL" ] || INFO=""
 
 # SELinux: permissive for the menu
 # Restored below as soon as the menu exits.
@@ -198,9 +190,6 @@ else
         --timeout "$MENU_TIMEOUT" \
         $SOFTARG \
         --title "$TITLE_TEXT" \
-        --status "$STATUS_TEXT" \
-        --message "$MESSAGE_TEXT" \
-        --info "$INFO" \
         --log "$RUNLOG"
     RC=$?
     restore_composer

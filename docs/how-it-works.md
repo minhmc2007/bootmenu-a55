@@ -34,10 +34,34 @@ modeset again.
 
 ## Input
 
-Every `/dev/input/event*` is opened and checked for the `KEY_POWER`
-capability with `EVIOCGBIT`. All matching devices are polled. A press
-(`value == 1`) continues the boot. Reading evdev does not consume the key
-for Android.
+Every `/dev/input/event*` is opened and checked with `EVIOCGBIT` for
+`KEY_POWER`, `KEY_VOLUMEUP`, and `KEY_VOLUMEDOWN`. All matching devices are
+polled. VOL up/down moves the selection, POWER activates it. Reading evdev
+does not consume the key for Android.
+
+## Alpine console
+
+`post-fs-data.sh` only starts `bin/bootmenu`; the console runs in the same
+process. Selecting Alpine forks a shell:
+
+1. A pty is opened and its window size is set from the display size.
+2. The child starts a new session, takes the pty as controlling terminal,
+   unshares the mount namespace, mounts proc, sys, dev, and tmp, then
+   `chroot`s to `/data/local/alpine` and execs `/bin/sh -l`.
+3. The parent keeps DRM master, reads the pty, and renders a text grid with
+   the same font and dumb buffers as the menu. ANSI cursor movement, erase,
+   and scroll are handled; colors are ignored.
+4. Holding VOL up and VOL down at the same time kills the shell's process
+   group and returns to the menu. Closing the pty does the same if the shell
+   exits.
+
+The menu checks `/data/local/alpine/bin/busybox`. Without it the Alpine entry is
+red and POWER does nothing. The installer extracts the bundled minirootfs
+there, and skips extraction when a rootfs already exists.
+
+No PID or user namespace is available on this kernel, so Alpine sees the
+Android process list. Mount, UTS, IPC, network, time, and cgroup namespaces
+are not all used yet; only the mount namespace is unshared for now.
 
 ## SELinux
 
@@ -47,7 +71,8 @@ fixed by the next reboot.
 
 ## Vibrator
 
-A POWER press writes `150` to `/sys/class/timed_output/vibrator/enable`.
+A selection change and a POWER press each write `150` to
+`/sys/class/timed_output/vibrator/enable`.
 
 ## Logging
 
@@ -84,9 +109,9 @@ itself needs no system file.
 
 | Code | Meaning |
 | --- | --- |
-| 0 | POWER key pressed - continue boot |
+| 0 | Android selected - continue boot |
 | 2 | timeout - continue boot |
-| 3 | no POWER key device - continue boot |
+| 3 | no key input device - continue boot |
 | 4 | unexpected error |
 
 ## Credits
