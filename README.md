@@ -29,8 +29,13 @@ should work too.
 ## Alpine
 
 The installer extracts the bundled Alpine minirootfs to `/data/local/alpine`.
-Select **Alpine Linux** to run a shell there, with the whole screen used as
-the terminal. Hold **VOL+** and **VOL-** together to return to the menu.
+Select **Alpine Linux** to run a shell there. An on-screen US QWERTY keyboard
+covers the bottom 45% of the screen; tap a key to type. TERM keys are in the
+top row: Ctrl, Alt, Esc, Tab, and the four arrows.
+
+In the console, **POWER** sends Enter and a single **VOL+** or **VOL-** press
+sends the up or down arrow. Tap **VOL+** and **VOL-** together to show or hide
+the keyboard. Hold both to return to the menu.
 
 If the rootfs is missing, the Alpine entry is red and cannot be selected.
 

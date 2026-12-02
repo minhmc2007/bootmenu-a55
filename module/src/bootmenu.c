@@ -34,9 +34,14 @@
 #define DEF_TIMEOUT  300
 
 #define EV_KEY_          0x01
+#define EV_ABS_          0x03
 #define KEY_VOLUMEDOWN_  114
 #define KEY_VOLUMEUP_    115
 #define KEY_POWER_       116
+#define KEY_BTN_TOUCH_   330
+#define ABS_MT_POSITION_X_ 0x35
+#define ABS_MT_POSITION_Y_ 0x36
+#define ABS_MT_TRACKING_ID_ 0x39
 #define KEY_MAX_BITS     96
 
 #define COL_BG      0x050708
@@ -90,7 +95,14 @@ struct bm_input_event {
     uint16_t type, code;
     int32_t value;
 };
+
+struct bm_absinfo {
+    int32_t value, minimum, maximum, fuzz, flat, resolution;
+};
+
 #define BM_EVIOCGBIT(len) _IOC(_IOC_READ, 'E', 0x20 + EV_KEY_, (len))
+#define BM_EVIOCGBIT_EV(ev, len) _IOC(_IOC_READ, 'E', 0x20 + (ev), (len))
+#define BM_EVIOCGABS(abs) _IOC(_IOC_READ, 'E', 0x40 + (abs), sizeof(struct bm_absinfo))
 
 /* DRM mode structures - field order and sizes must match the kernel */
 struct bm_modeinfo {
@@ -208,6 +220,13 @@ static void bm_log(const char *fmt, ...)
 }
 
 typedef struct { int w, h; uint32_t *px; } canvas;
+
+static long long now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
 
 static void cnv_fill(canvas *c, uint32_t rgb)
 {
@@ -832,8 +851,6 @@ static struct pollfd g_kfds[MAX_KEYS];
 static int g_kfd_ids[MAX_KEYS];
 static char g_kdev_names[MAX_KEYS][64];
 static int g_nkeys = 0;
-static int g_vol_up = 0;
-static int g_vol_down = 0;
 
 struct key_event { int code, value; };
 
@@ -908,12 +925,125 @@ static int input_drain(struct key_event *out, int max)
     return n;
 }
 
-static void track_volume(const struct key_event *e)
+static int g_touch_fd = -1;
+static int g_touch_xmin, g_touch_xmax = 1079;
+static int g_touch_ymin, g_touch_ymax = 2339;
+static int g_touch_x, g_touch_y;
+static int g_touch_down;
+
+static int touch_open(void)
 {
-    if (e->code == KEY_VOLUMEUP_)
-        g_vol_up = e->value ? 1 : 0;
-    else if (e->code == KEY_VOLUMEDOWN_)
-        g_vol_down = e->value ? 1 : 0;
+    DIR *d = opendir("/dev/input");
+    if (!d) return -1;
+
+    int fallback = -1;
+    char fallback_name[64] = "";
+    struct dirent *de;
+    while ((de = readdir(d))) {
+        if (strncmp(de->d_name, "event", 5) != 0) continue;
+        char path[280];
+        snprintf(path, sizeof(path), "/dev/input/%s", de->d_name);
+        int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) continue;
+
+        unsigned char absbits[8];
+        memset(absbits, 0, sizeof(absbits));
+        if (ioctl(fd, BM_EVIOCGBIT_EV(EV_ABS_, sizeof(absbits)), absbits) < 0 ||
+            !key_present(absbits, ABS_MT_POSITION_X_) ||
+            !key_present(absbits, ABS_MT_POSITION_Y_)) {
+            close(fd);
+            continue;
+        }
+
+        char name[64] = "?";
+        if (ioctl(fd, _IOC(_IOC_READ, 'E', 0x06, sizeof(name) - 1), name) < 0)
+            name[0] = '?', name[1] = 0;
+
+        if (strstr(name, "touchscreen")) {
+            if (fallback >= 0) close(fallback);
+            g_touch_fd = fd;
+            snprintf(fallback_name, sizeof(fallback_name), "%s", name);
+            break;
+        }
+        if (fallback < 0) {
+            fallback = fd;
+            snprintf(fallback_name, sizeof(fallback_name), "%s", name);
+        } else {
+            close(fd);
+        }
+    }
+    closedir(d);
+
+    if (g_touch_fd < 0) g_touch_fd = fallback;
+
+    if (g_touch_fd < 0) {
+        bm_log("touch: no multitouch device");
+        return -1;
+    }
+
+    struct bm_absinfo ai;
+    if (ioctl(g_touch_fd, BM_EVIOCGABS(ABS_MT_POSITION_X_), &ai) == 0) {
+        g_touch_xmin = ai.minimum;
+        g_touch_xmax = ai.maximum;
+    }
+    if (ioctl(g_touch_fd, BM_EVIOCGABS(ABS_MT_POSITION_Y_), &ai) == 0) {
+        g_touch_ymin = ai.minimum;
+        g_touch_ymax = ai.maximum;
+    }
+    bm_log("touch: %s x=%d..%d y=%d..%d",
+           fallback_name, g_touch_xmin, g_touch_xmax,
+           g_touch_ymin, g_touch_ymax);
+    return 0;
+}
+
+static int touch_read(int *tx, int *ty)
+{
+    static struct bm_input_event evs[64];
+    int tap = 0;
+    if (g_touch_fd < 0) return 0;
+
+    for (;;) {
+        ssize_t r = read(g_touch_fd, evs, sizeof(evs));
+        if (r <= 0) break;
+        size_t cnt = (size_t)r / sizeof(evs[0]);
+        for (size_t i = 0; i < cnt; i++) {
+            struct bm_input_event *e = &evs[i];
+            if (e->type == EV_ABS_) {
+                if (e->code == ABS_MT_POSITION_X_) {
+                    g_touch_x = e->value;
+                } else if (e->code == ABS_MT_POSITION_Y_) {
+                    g_touch_y = e->value;
+                } else if (e->code == ABS_MT_TRACKING_ID_) {
+                    if (e->value >= 0) {
+                        g_touch_down = 1;
+                    } else if (g_touch_down) {
+                        g_touch_down = 0;
+                        *tx = g_touch_x;
+                        *ty = g_touch_y;
+                        tap = 1;
+                    }
+                }
+            } else if (e->type == EV_KEY_ && e->code == KEY_BTN_TOUCH_) {
+                if (e->value && !g_touch_down) {
+                    g_touch_down = 1;
+                } else if (!e->value && g_touch_down) {
+                    g_touch_down = 0;
+                    *tx = g_touch_x;
+                    *ty = g_touch_y;
+                    tap = 1;
+                }
+            }
+        }
+    }
+    return tap;
+}
+
+static void touch_flush(void)
+{
+    static struct bm_input_event evs[64];
+    if (g_touch_fd < 0) return;
+    while (read(g_touch_fd, evs, sizeof(evs)) > 0) {}
+    g_touch_down = 0;
 }
 
 static void buzz(const char *path)
@@ -1170,21 +1300,305 @@ static void term_feed(term *t, const unsigned char *p, size_t n)
     }
 }
 
-static void render_term(canvas *c, term *t)
+static void render_term(canvas *c, term *t, int kb_open)
 {
-    int cw = 14 * t->scale;
+    int cw = BM_FONT_ADVANCE * t->scale;
     int ch = BM_FONT_H * t->scale;
+    int kh = kb_open ? c->h * 45 / 100 : 0;
+    int visible = (c->h - kh) / ch;
+    if (visible < 1) visible = 1;
+    if (visible > t->rows) visible = t->rows;
+
+    int start = 0;
+    if (t->cy >= visible) start = t->cy - visible + 1;
+    if (start > t->rows - visible) start = t->rows - visible;
+    if (start < 0) start = 0;
 
     cnv_fill(c, 0x000000);
-    for (int y = 0; y < t->rows; y++)
+    for (int y = 0; y < visible; y++)
         for (int x = 0; x < t->cols; x++) {
-            unsigned char g = (unsigned char)t->cell[y][x];
+            unsigned char g = (unsigned char)t->cell[y + start][x];
             if (g == ' ') continue;
             cnv_char(c, x * cw, y * ch, t->scale, COL_WHITE, g);
         }
-    if (t->cx < t->cols && t->cy < t->rows)
-        cnv_rect(c, t->cx * cw, t->cy * ch + ch - 2 * t->scale,
+    int cy = t->cy - start;
+    if (t->cx < t->cols && cy >= 0 && cy < visible)
+        cnv_rect(c, t->cx * cw, cy * ch + ch - 2 * t->scale,
                  cw, 2 * t->scale, COL_GREEN);
+}
+
+enum {
+    K_CHAR, K_SHIFT, K_CTRL, K_ALT, K_ESC, K_TAB,
+    K_LEFT, K_UP, K_DOWN, K_RIGHT, K_DEL, K_ENTER, K_SPACE
+};
+
+typedef struct {
+    const char *label;
+    const char *base;
+    const char *shifted;
+    unsigned char kind;
+    unsigned char weight;
+} osk_key;
+
+typedef struct { const osk_key *keys; int n; } osk_row;
+
+#define OSK_CHAR(l, b, s) { l, b, s, K_CHAR, 1 }
+#define OSK_FN(l, k, w) { l, NULL, NULL, k, w }
+
+static const osk_key row_tool[] = {
+    OSK_FN("Ctrl", K_CTRL, 1), OSK_FN("Alt", K_ALT, 1),
+    OSK_FN("Esc", K_ESC, 1), OSK_FN("Tab", K_TAB, 1),
+    OSK_FN("<", K_LEFT, 1), OSK_FN("^", K_UP, 1),
+    OSK_FN("v", K_DOWN, 1), OSK_FN(">", K_RIGHT, 1),
+};
+static const osk_key row_num[] = {
+    OSK_CHAR("1", "1", "!"), OSK_CHAR("2", "2", "@"),
+    OSK_CHAR("3", "3", "#"), OSK_CHAR("4", "4", "$"),
+    OSK_CHAR("5", "5", "%"), OSK_CHAR("6", "6", "^"),
+    OSK_CHAR("7", "7", "&"), OSK_CHAR("8", "8", "*"),
+    OSK_CHAR("9", "9", "("), OSK_CHAR("0", "0", ")"),
+};
+static const osk_key row_q[] = {
+    OSK_CHAR("q", "q", "Q"), OSK_CHAR("w", "w", "W"),
+    OSK_CHAR("e", "e", "E"), OSK_CHAR("r", "r", "R"),
+    OSK_CHAR("t", "t", "T"), OSK_CHAR("y", "y", "Y"),
+    OSK_CHAR("u", "u", "U"), OSK_CHAR("i", "i", "I"),
+    OSK_CHAR("o", "o", "O"), OSK_CHAR("p", "p", "P"),
+};
+static const osk_key row_a[] = {
+    OSK_CHAR("a", "a", "A"), OSK_CHAR("s", "s", "S"),
+    OSK_CHAR("d", "d", "D"), OSK_CHAR("f", "f", "F"),
+    OSK_CHAR("g", "g", "G"), OSK_CHAR("h", "h", "H"),
+    OSK_CHAR("j", "j", "J"), OSK_CHAR("k", "k", "K"),
+    OSK_CHAR("l", "l", "L"), OSK_FN("Del", K_DEL, 1),
+};
+static const osk_key row_z[] = {
+    OSK_FN("Shift", K_SHIFT, 2),
+    OSK_CHAR("z", "z", "Z"), OSK_CHAR("x", "x", "X"),
+    OSK_CHAR("c", "c", "C"), OSK_CHAR("v", "v", "V"),
+    OSK_CHAR("b", "b", "B"), OSK_CHAR("n", "n", "N"),
+    OSK_CHAR("m", "m", "M"), OSK_CHAR(",", ",", "<"),
+    OSK_CHAR(".", ".", ">"),
+};
+static const osk_key row_p[] = {
+    OSK_CHAR("-", "-", "_"), OSK_CHAR("=", "=", "+"),
+    OSK_CHAR("[", "[", "{"), OSK_CHAR("]", "]", "}"),
+    OSK_CHAR(";", ";", ":"), OSK_CHAR("'", "'", "\""),
+    OSK_CHAR("\\", "\\", "|"), OSK_CHAR("/", "/", "?"),
+    OSK_CHAR("`", "`", "~"),
+};
+static const osk_key row_bottom[] = {
+    OSK_FN("Space", K_SPACE, 6), OSK_FN("Enter", K_ENTER, 4),
+};
+
+static const osk_row osk_rows[] = {
+    { row_tool, 8 }, { row_num, 10 }, { row_q, 10 },
+    { row_a, 10 }, { row_z, 10 }, { row_p, 9 }, { row_bottom, 2 },
+};
+#define OSK_ROWS ((int)(sizeof(osk_rows) / sizeof(osk_rows[0])))
+
+static int g_kb_open = 1;
+static int g_kb_shift, g_kb_ctrl, g_kb_alt;
+
+static void kb_geometry(canvas *c, int *top, int *margin, int *gap, int *rh)
+{
+    int kh = c->h * 45 / 100;
+    int m = c->w / 180;
+    if (m < 4) m = 4;
+    *top = c->h - kh;
+    *margin = m;
+    *gap = m;
+    *rh = (kh - m * (OSK_ROWS + 1)) / OSK_ROWS;
+}
+
+static int kb_key_rect(canvas *c, int row, int col,
+                       int *x, int *y, int *w, int *h)
+{
+    int top, margin, gap, rh;
+    kb_geometry(c, &top, &margin, &gap, &rh);
+    if (row < 0 || row >= OSK_ROWS) return 0;
+    const osk_row *r = &osk_rows[row];
+    if (col < 0 || col >= r->n) return 0;
+
+    int total = 0;
+    for (int i = 0; i < r->n; i++) total += r->keys[i].weight;
+    int avail = c->w - 2 * margin - gap * (r->n - 1);
+
+    int before = 0;
+    for (int i = 0; i < col; i++) before += r->keys[i].weight;
+    int x0 = margin + (avail * before) / total + col * gap;
+    int x1 = margin + (avail * (before + r->keys[col].weight)) / total + col * gap;
+
+    *x = x0;
+    *y = top + gap + row * (rh + gap);
+    *w = x1 - x0;
+    *h = rh;
+    return 1;
+}
+
+static int kb_key_at(canvas *c, int x, int y, int *row, int *col)
+{
+    int top, margin, gap, rh;
+    kb_geometry(c, &top, &margin, &gap, &rh);
+    (void)margin;
+    if (y < top + gap) return 0;
+    int r = (y - top - gap) / (rh + gap);
+    if (r < 0 || r >= OSK_ROWS) return 0;
+
+    int ky = top + gap + r * (rh + gap);
+    if (y < ky || y >= ky + rh) return 0;
+
+    const osk_row *rr = &osk_rows[r];
+    int total = 0;
+    for (int i = 0; i < rr->n; i++) total += rr->keys[i].weight;
+    int avail = c->w - 2 * margin - gap * (rr->n - 1);
+    for (int i = 0; i < rr->n; i++) {
+        int before = 0;
+        for (int j = 0; j < i; j++) before += rr->keys[j].weight;
+        int x0 = margin + (avail * before) / total + i * gap;
+        int x1 = margin + (avail * (before + rr->keys[i].weight)) / total + i * gap;
+        if (x >= x0 && x < x1) {
+            *row = r;
+            *col = i;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void pty_send(int fd, const char *s, size_t n)
+{
+    while (n > 0) {
+        ssize_t r = write(fd, s, n);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return;
+        }
+        s += r;
+        n -= (size_t)r;
+    }
+}
+
+static unsigned char ctrl_char(unsigned char ch)
+{
+    if (ch >= 'a' && ch <= 'z') return (unsigned char)(ch - 'a' + 1);
+    if (ch >= 'A' && ch <= 'Z') return (unsigned char)(ch - 'A' + 1);
+    if (ch == ' ') return 0;
+    switch (ch) {
+    case '[': return 0x1b;
+    case '\\': return 0x1c;
+    case ']': return 0x1d;
+    case '^': return 0x1e;
+    case '_': return 0x1f;
+    case '?': return 0x7f;
+    default: return ch;
+    }
+}
+
+static void kb_send_bytes(int fd, const char *s, size_t n)
+{
+    if (g_kb_alt) {
+        char esc = 0x1b;
+        pty_send(fd, &esc, 1);
+        g_kb_alt = 0;
+    }
+    if (g_kb_ctrl && n == 1) {
+        unsigned char ch = ctrl_char((unsigned char)s[0]);
+        pty_send(fd, (const char *)&ch, 1);
+        g_kb_ctrl = 0;
+    } else {
+        pty_send(fd, s, n);
+        g_kb_ctrl = 0;
+    }
+    g_kb_shift = 0;
+}
+
+static void kb_activate(int fd, int row, int col)
+{
+    const osk_key *k = &osk_rows[row].keys[col];
+    switch (k->kind) {
+    case K_SHIFT: g_kb_shift = !g_kb_shift; return;
+    case K_CTRL:  g_kb_ctrl = !g_kb_ctrl;   return;
+    case K_ALT:   g_kb_alt = !g_kb_alt;     return;
+    case K_CHAR: {
+        const char *s = (g_kb_shift && k->shifted) ? k->shifted : k->base;
+        kb_send_bytes(fd, s, strlen(s));
+        return;
+    }
+    case K_DEL:   kb_send_bytes(fd, "\x7f", 1); return;
+    case K_ENTER: kb_send_bytes(fd, "\r", 1); return;
+    case K_TAB:   kb_send_bytes(fd, "\t", 1); return;
+    case K_ESC:   kb_send_bytes(fd, "\x1b", 1); return;
+    case K_SPACE: kb_send_bytes(fd, " ", 1); return;
+    case K_LEFT:  kb_send_bytes(fd, "\x1b[D", 3); return;
+    case K_UP:    kb_send_bytes(fd, "\x1b[A", 3); return;
+    case K_DOWN:  kb_send_bytes(fd, "\x1b[B", 3); return;
+    case K_RIGHT: kb_send_bytes(fd, "\x1b[C", 3); return;
+    default: return;
+    }
+}
+
+static void cnv_arrow(canvas *c, int x, int y, int w, int h, int kind, uint32_t rgb)
+{
+    int cx = x + w / 2, cy = y + h / 2;
+    int half = (w < h ? w : h) / 4;
+    for (int i = 0; i <= half; i++) {
+        int span = i;
+        switch (kind) {
+        case K_UP:
+            cnv_rect(c, cx - span, cy - half + i, span * 2 + 1, 1, rgb);
+            break;
+        case K_DOWN:
+            cnv_rect(c, cx - span, cy + half - i, span * 2 + 1, 1, rgb);
+            break;
+        case K_LEFT:
+            cnv_rect(c, cx - half + i, cy - span, 1, span * 2 + 1, rgb);
+            break;
+        case K_RIGHT:
+            cnv_rect(c, cx + half - i, cy - span, 1, span * 2 + 1, rgb);
+            break;
+        }
+    }
+}
+
+static void render_keyboard(canvas *c)
+{
+    int top, margin, gap, rh;
+    kb_geometry(c, &top, &margin, &gap, &rh);
+    (void)margin;
+    cnv_rect(c, 0, top, c->w, c->h - top, 0x090d11);
+    cnv_rect(c, 0, top, c->w, 2, COL_GREEN_D);
+
+    for (int r = 0; r < OSK_ROWS; r++) {
+        const osk_row *row = &osk_rows[r];
+        for (int i = 0; i < row->n; i++) {
+            const osk_key *k = &row->keys[i];
+            int x, y, w, h;
+            kb_key_rect(c, r, i, &x, &y, &w, &h);
+
+            int active = (k->kind == K_SHIFT && g_kb_shift) ||
+                         (k->kind == K_CTRL && g_kb_ctrl) ||
+                         (k->kind == K_ALT && g_kb_alt);
+            uint32_t bg = 0x141a21;
+            uint32_t edge = active ? COL_GREEN : 0x2b333d;
+            uint32_t fg = active ? COL_GREEN : COL_WHITE;
+
+            cnv_rect(c, x, y, w, h, edge);
+            cnv_rect(c, x + 1, y + 1, w - 2, h - 2, bg);
+
+            if (k->kind >= K_LEFT && k->kind <= K_RIGHT) {
+                cnv_arrow(c, x, y, w, h, k->kind, fg);
+                continue;
+            }
+
+            int sc = 5;
+            while (sc > 1 && (text_w(sc, k->label) > w - 6 ||
+                              BM_FONT_H * sc > h - 6))
+                sc--;
+            cnv_text(c, x + (w - text_w(sc, k->label)) / 2,
+                     y + (h - BM_FONT_H * sc) / 2, sc, fg, k->label);
+        }
+    }
 }
 
 static int alpine_mounts(const char *root)
@@ -1221,11 +1635,11 @@ static int alpine_console(canvas *c)
     int scale = 2;
     int cols = 80, rows = 24;
     if (g_disp.w > 0 && g_disp.h > 0) {
-        cols = g_disp.w / (14 * scale);
+        cols = g_disp.w / (BM_FONT_ADVANCE * scale);
         rows = g_disp.h / (BM_FONT_H * scale);
         if (cols < 20) {
             scale = 1;
-            cols = g_disp.w / 14;
+            cols = g_disp.w / BM_FONT_ADVANCE;
             rows = g_disp.h / BM_FONT_H;
         }
     }
@@ -1294,17 +1708,38 @@ static int alpine_console(canvas *c)
 
     term t;
     term_init(&t, cols, rows, scale);
+
     int running = 1;
+    int dirty = 1;
     int status = 0;
     char buf[4096];
 
+    int vol_up = 0, vol_down = 0;
+    int chord_up = 0, chord_down = 0;
+    int chord_active = 0, chord_fired = 0;
+    long long chord_start = 0;
+
+    g_kb_open = 1;
+    g_kb_shift = g_kb_ctrl = g_kb_alt = 0;
+    touch_flush();
+
     while (running) {
-        struct pollfd pfds[1 + MAX_KEYS];
+        struct pollfd pfds[2 + MAX_KEYS];
         int np = 0;
         pfds[np].fd = master;
         pfds[np].events = POLLIN;
         pfds[np].revents = 0;
         np++;
+
+        int touch_idx = -1;
+        if (g_touch_fd >= 0) {
+            touch_idx = np;
+            pfds[np].fd = g_touch_fd;
+            pfds[np].events = POLLIN;
+            pfds[np].revents = 0;
+            np++;
+        }
+
         for (int i = 0; i < g_nkeys; i++) {
             pfds[np].fd = g_kfd_ids[i];
             pfds[np].events = POLLIN;
@@ -1323,11 +1758,72 @@ static int alpine_console(canvas *c)
                 running = 0;
         }
 
+        if (touch_idx >= 0 && (pfds[touch_idx].revents & POLLIN)) {
+            int rx, ry;
+            if (touch_read(&rx, &ry)) {
+                int span = g_touch_xmax - g_touch_xmin + 1;
+                int span_y = g_touch_ymax - g_touch_ymin + 1;
+                int x = (rx - g_touch_xmin) * c->w / span;
+                int y = (ry - g_touch_ymin) * c->h / span_y;
+                if (g_kb_open && x >= 0 && x < c->w && y >= 0 && y < c->h) {
+                    int row, col;
+                    if (kb_key_at(c, x, y, &row, &col)) {
+                        kb_activate(master, row, col);
+                        dirty = 1;
+                    }
+                }
+            }
+        }
+
         struct key_event ev[32];
         int n = input_drain(ev, 32);
-        for (int i = 0; i < n; i++)
-            track_volume(&ev[i]);
-        if (g_vol_up && g_vol_down) {
+        for (int i = 0; i < n; i++) {
+            struct key_event *e = &ev[i];
+
+            if (e->code == KEY_POWER_) {
+                if (e->value == 1) {
+                    char cr = '\r';
+                    pty_send(master, &cr, 1);
+                }
+                continue;
+            }
+            if (e->code != KEY_VOLUMEUP_ && e->code != KEY_VOLUMEDOWN_)
+                continue;
+
+            int *state = e->code == KEY_VOLUMEUP_ ? &vol_up : &vol_down;
+            int *chord = e->code == KEY_VOLUMEUP_ ? &chord_up : &chord_down;
+            const char *arrow = e->code == KEY_VOLUMEUP_ ? "\x1b[A" : "\x1b[B";
+
+            if (e->value == 1) {
+                if (*state) continue;
+                *state = 1;
+                if (vol_up && vol_down && !chord_active) {
+                    chord_active = 1;
+                    chord_fired = 0;
+                    chord_up = chord_down = 1;
+                    chord_start = now_ms();
+                }
+            } else if (e->value == 0) {
+                *state = 0;
+                if (chord_active) {
+                    if (!chord_fired && now_ms() - chord_start < 700) {
+                        g_kb_open = !g_kb_open;
+                        dirty = 1;
+                        bm_log("alpine: keyboard %s", g_kb_open ? "open" : "hidden");
+                    }
+                    chord_active = 0;
+                }
+                int suppress = *chord;
+                *chord = 0;
+                if (!vol_up && !vol_down)
+                    chord_up = chord_down = 0;
+                if (!suppress)
+                    pty_send(master, arrow, 3);
+            }
+        }
+
+        if (chord_active && !chord_fired && now_ms() - chord_start >= 700) {
+            chord_fired = 1;
             bm_log("alpine: both volume keys held - back to menu");
             running = 0;
         }
@@ -1337,9 +1833,11 @@ static int alpine_console(canvas *c)
             running = 0;
         }
 
-        if (t.dirty && g_disp.type) {
-            render_term(c, &t);
+        if ((dirty || t.dirty) && g_disp.type) {
+            render_term(c, &t, g_kb_open);
+            if (g_kb_open) render_keyboard(c);
             disp_commit(c);
+            dirty = 0;
             t.dirty = 0;
         }
     }
@@ -1349,7 +1847,6 @@ static int alpine_console(canvas *c)
         waitpid(pid, &status, 0);
     }
     close(master);
-    g_vol_up = g_vol_down = 0;
     return 1;
 }
 
@@ -1524,6 +2021,8 @@ int main(int argc, char **argv)
         free(c.px);
         return EXIT_FAILOPEN;
     }
+
+    touch_open();
 
     if (!have_disp)
         bm_log("display: menu will run blind (waiting for keys anyway)");

@@ -20,9 +20,12 @@ KernelSU's `post-fs-data` stage, before zygote, SurfaceFlinger, or the boot
 animation exist. `/system` is never written.
 
 The installer extracts the bundled Alpine minirootfs to
-`/data/local/alpine`. In the console, hold **VOL+** and **VOL-** together to
-return to the menu. If the rootfs is missing, the Alpine entry is red and
-cannot be selected.
+`/data/local/alpine`. The console has an on-screen US QWERTY keyboard over
+the bottom 45% of the screen; tap a key to type, and use the top row for
+Ctrl, Alt, Esc, Tab, and the four arrows. **POWER** sends Enter, a single
+**VOL+** or **VOL-** press sends the up or down arrow, tapping both together
+shows or hides the keyboard, and holding both returns to the menu. If the
+rootfs is missing, the Alpine entry is red and cannot be selected.
 
 ## Configuration
 

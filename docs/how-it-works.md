@@ -39,6 +39,11 @@ Every `/dev/input/event*` is opened and checked with `EVIOCGBIT` for
 polled. VOL up/down moves the selection, POWER activates it. Reading evdev
 does not consume the key for Android.
 
+The console also opens the first multitouch device whose name contains
+`touchscreen` and reads `ABS_MT_POSITION_X/Y` and `ABS_MT_TRACKING_ID` for
+taps. The touch range is scaled to the display. Touch input is only used for
+the on-screen keyboard; the menu ignores it.
+
 ## Alpine console
 
 `post-fs-data.sh` only starts `bin/bootmenu`; the console runs in the same
@@ -50,10 +55,16 @@ process. Selecting Alpine forks a shell:
    `chroot`s to `/data/local/alpine` and execs `/bin/sh -l`.
 3. The parent keeps DRM master, reads the pty, and renders a text grid with
    the same font and dumb buffers as the menu. ANSI cursor movement, erase,
-   and scroll are handled; colors are ignored.
-4. Holding VOL up and VOL down at the same time kills the shell's process
-   group and returns to the menu. Closing the pty does the same if the shell
-   exits.
+   and scroll are handled; colors are ignored. With the keyboard open the
+   grid is shown in the top 55% of the screen, scrolled to keep the cursor
+   visible.
+4. The on-screen keyboard is a US QWERTY table with a Ctrl/Alt/Esc/Tab and
+   arrow row on top. Shift, Ctrl, and Alt are one-shot modifiers. Tapping a
+   key writes the matching bytes to the pty; arrows send `ESC [ A/B/C/D`.
+5. In the console, POWER writes Enter and a single VOL up/down press sends
+   the up/down arrow. Tapping both volume keys together toggles the keyboard.
+   Holding both for 700 ms kills the shell's process group and returns to
+   the menu. Closing the pty does the same if the shell exits.
 
 The menu checks `/data/local/alpine/bin/busybox`. Without it the Alpine entry is
 red and POWER does nothing. The installer extracts the bundled minirootfs
