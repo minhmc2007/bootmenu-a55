@@ -28,7 +28,7 @@ QEMU=$MODDIR/qemu/qemu-system-aarch64
 [ -x "$QEMU" ] || QEMU=$(command -v qemu-system-aarch64)
 [ -n "$QEMU" ] || { log "emulator: qemu-system-aarch64 not bundled (run build/fetch_qemu.sh)"; exit 127; }
 
-GUEST=$DATA/guests/$(basename "$IMAGE")
+GUEST=$DATA/guests/$(basename "$IMAGE" | tr ' /\\' '___')
 mkdir -p "$GUEST"
 {
     echo "width=$WIDTH"
@@ -42,6 +42,9 @@ log "emulator: $IMAGE"
 log "emulator: ${WIDTH}x${HEIGHT} nav3=$NAV3 audio=$AUDIO touch=$TOUCH"
 log "emulator: guest dir $GUEST"
 log "emulator: vnc 127.0.0.1:5900"
+if [ ! -f "$IMAGE.kernel" ]; then
+    log "emulator: $IMAGE.kernel missing - a raw disk image alone has no bootable kernel"
+fi
 
 set -- -M virt -cpu max -m 2048 -smp 4
 set -- "$@" -drive "file=$IMAGE,format=raw,if=virtio"

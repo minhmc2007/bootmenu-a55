@@ -1915,11 +1915,11 @@ typedef struct {
     int done;
     int standalone;
     int from_image;
+    char path[PATH_MAX];
 } fm_state;
 
 static const int emu_res[][2] = {
-    { 1080, 2160 }, { 1080, 2340 }, { 720, 1440 },
-    { 540, 1080 }, { 1440, 2880 },
+    { 360, 780 }, { 540, 1170 }, { 720, 1560 }, { 1080, 2340 },
 };
 #define EMU_NRES ((int)(sizeof(emu_res) / sizeof(emu_res[0])))
 
@@ -1934,7 +1934,7 @@ static emu_cfg emu_cfg_default(void)
     c.audio = 1;
     c.touch = 1;
     c.w = 1080;
-    c.h = 2160;
+    c.h = 2340;
     return c;
 }
 
@@ -2653,6 +2653,8 @@ typedef struct {
     int connected;
 } rfb;
 
+static int rfb_request(rfb *r, int incremental);
+
 static int rfb_connect(rfb *r)
 {
     struct sockaddr_in a;
@@ -2720,7 +2722,7 @@ static int rfb_connect(rfb *r)
     stage = 9;
 
     memset(pf, 0, sizeof(pf));
-    pf[0] = 32; pf[1] = 24; pf[2] = 0; pf[3] = 1;
+    pf[0] = 32; pf[1] = 24; pf[2] = 0; pf[3] = 0;
     pf[4] = 255; pf[5] = 255; pf[6] = 255;
     pf[7] = 0; pf[8] = 8; pf[9] = 16;
     unsigned char setpf[20];
@@ -2738,6 +2740,7 @@ static int rfb_connect(rfb *r)
     r->px = calloc((size_t)r->w * r->h, 4);
     if (!r->px) goto fail;
     r->connected = 1;
+    if (!rfb_request(r, 0)) goto fail;
     bm_log("vnc: connected %dx%d", r->w, r->h);
     return 1;
 
@@ -2755,6 +2758,20 @@ static void rfb_close(rfb *r)
     r->px = NULL;
     r->fd = -1;
     r->connected = 0;
+}
+
+static int rfb_request(rfb *r, int incremental)
+{
+    unsigned char m[10];
+
+    if (!r->connected || r->fd < 0 || r->w <= 0 || r->h <= 0) return 0;
+    m[0] = 3;
+    m[1] = (unsigned char)(incremental ? 1 : 0);
+    m[2] = 0; m[3] = 0;
+    m[4] = 0; m[5] = 0;
+    m[6] = (unsigned char)(r->w >> 8); m[7] = (unsigned char)r->w;
+    m[8] = (unsigned char)(r->h >> 8); m[9] = (unsigned char)r->h;
+    return send(r->fd, m, 10, 0) == 10;
 }
 
 static int rfb_update(rfb *r)
@@ -2940,6 +2957,12 @@ static int emu_run(canvas *c, fm_state *s)
     touch_flush();
 
     while (g_emu_pid > 0) {
+        int st;
+        if (waitpid(g_emu_pid, &st, WNOHANG) == g_emu_pid) {
+            bm_log("emulator: exited");
+            g_emu_pid = -1;
+            break;
+        }
         struct pollfd pfd[2 + MAX_KEYS];
         int np = 0;
         pfd[np].fd = r.fd; pfd[np].events = POLLIN; pfd[np].revents = 0; np++;
@@ -2966,6 +2989,9 @@ static int emu_run(canvas *c, fm_state *s)
                     if (rfb_connect(&r)) { connected = 1; break; }
                 }
                 if (!connected) break;
+            } else if (!rfb_request(&r, 1)) {
+                bm_log("vnc: update request failed");
+                break;
             }
             if (view == EMU_VIEW) dirty = 1;
         }
@@ -3105,6 +3131,7 @@ static void fm_open_selected(fm_state *s)
         return;
     }
     if (has_img_ext(s->file)) {
+        snprintf(s->path, sizeof(s->path), "%s", full);
         emu_cfg_for(&s->store, s->file, &s->cfg, &s->cfg_img);
         s->from_image = 1;
         s->state = FM_EMU;
@@ -3388,7 +3415,7 @@ tap_activate:
                     emu_stop();
                 } else {
                     emu_cfg_for(&s->store, s->file, &s->cfg, &s->cfg_img);
-                    emu_start(s->file, &s->cfg);
+                    emu_start(s->path[0] ? s->path : s->file, &s->cfg);
                     emu_run(c, s);
                 }
             }
@@ -3488,6 +3515,7 @@ static void emu_settings_screen(canvas *c, fm_state *s)
 
     memset(&t, 0, sizeof(t));
     snprintf(t.file, sizeof(t.file), "%s", s->file);
+    snprintf(t.path, sizeof(t.path), "%s", s->path);
     t.store = s->store;
     emu_cfg_for(&t.store, t.file, &t.cfg, &t.cfg_img);
     t.state = FM_EMU;
