@@ -17,6 +17,7 @@
 #include <dirent.h>
 #include <time.h>
 #include <signal.h>
+#include <ctype.h>
 #include <limits.h>
 #include <sched.h>
 #include <termios.h>
@@ -52,6 +53,16 @@
 #define COL_DIM     0x8a929c
 #define COL_SEL     0x14261c
 #define COL_RED     0xd05050
+
+#define DOS_BG       0x000000
+#define DOS_FG       0xaaaaaa
+#define DOS_BRIGHT   0xffffff
+#define DOS_DIM      0x6e6e6e
+#define DOS_FRAME    0x8c8c8c
+#define DOS_TITLE_BG 0x262626
+#define DOS_SEL_BG   0xaaaaaa
+#define DOS_SEL_FG   0x000000
+#define DOS_WARN     0xfc5454
 
 #define TERM_MAX_COLS 200
 #define TERM_MAX_ROWS 120
@@ -1128,121 +1139,188 @@ static const char *g_items[] = { "Android", "Alpine Linux" };
 #define MENU_HELP N_ITEMS
 #define N_BUTTONS (N_ITEMS + 1)
 
-static void render_menu(canvas *c, int sel, int seconds_left)
+typedef struct {
+    int x, w, top, title_h, body_y, bottom;
+} menu_frame;
+
+typedef struct {
+    int x, w, y, row_h;
+} menu_list;
+
+static void menu_frame_geom(canvas *c, menu_frame *f)
 {
     int W = c->w, H = c->h;
     int s = ui_scale(W);
+
+    f->w = W * 86 / 100;
+    f->x = (W - f->w) / 2;
+    f->top = H / 16;
+    f->bottom = H * 92 / 100;
+    f->title_h = BM_FONT_H * (s + 1) + BM_FONT_H * s;
+    f->body_y = f->top + f->title_h;
+}
+
+static void menu_list_geom(canvas *c, menu_list *m)
+{
+    menu_frame f;
+    int s = ui_scale(c->w);
+    int row_h = BM_FONT_H * (s + 1) + BM_FONT_H * (s + 1) / 2;
+
+    menu_frame_geom(c, &f);
+    m->x = f.x + 2 * BM_FONT_ADVANCE * s;
+    m->w = f.w - 4 * BM_FONT_ADVANCE * s;
+    m->row_h = row_h;
+    m->y = f.body_y + ((f.bottom - f.body_y) - N_BUTTONS * row_h) / 2;
+}
+
+static void upcase(char *dst, size_t n, const char *src)
+{
+    size_t i;
+
+    for (i = 0; src[i] && i + 1 < n; i++)
+        dst[i] = (char)toupper((unsigned char)src[i]);
+    dst[i] = 0;
+}
+
+static void draw_menu_frame(canvas *c, const menu_frame *f, const char *title)
+{
+    int s = ui_scale(c->w);
+    int ts = s + 1;
+    int lw = 2 * s;
+
+    cnv_fill(c, DOS_BG);
+    cnv_rect(c, f->x, f->top, f->w, f->title_h, DOS_TITLE_BG);
+    while (ts > s && text_w(ts, title) > f->w - 8 * s)
+        ts--;
+    cnv_text_center(c, f->top + (f->title_h - BM_FONT_H * ts) / 2,
+                    ts, DOS_BRIGHT, title);
+
+    cnv_rect(c, f->x, f->top, f->w, lw, DOS_FRAME);
+    cnv_rect(c, f->x, f->bottom - lw, f->w, lw, DOS_FRAME);
+    cnv_rect(c, f->x, f->top, lw, f->bottom - f->top, DOS_FRAME);
+    cnv_rect(c, f->x + f->w - lw, f->top, lw, f->bottom - f->top, DOS_FRAME);
+    cnv_rect(c, f->x, f->body_y, f->w, lw, DOS_FRAME);
+}
+
+static void render_menu(canvas *c, int sel, int seconds_left)
+{
+    menu_frame f;
+    menu_list m;
+    int s = ui_scale(c->w);
     int ts = s + 1;
     int gh = BM_FONT_H * s;
     int tgh = BM_FONT_H * ts;
+    int rh;
+    char buf[128];
 
-    cnv_fill(c, COL_BG);
-    cnv_rect(c, 0, 0, W, 3, COL_PANEL);
-    cnv_rect(c, 0, H - 3, W, 3, COL_PANEL);
+    menu_frame_geom(c, &f);
+    menu_list_geom(c, &m);
+    upcase(buf, sizeof(buf), g_title);
+    draw_menu_frame(c, &f, buf);
 
-    int y = H / 16;
-    cnv_text_center(c, y, ts, COL_WHITE, g_title);
-    y += tgh + gh / 2;
+    int y = f.body_y + gh;
     if (g_kernel[0]) {
-        cnv_text_center(c, y, s, COL_DIM, g_kernel);
+        upcase(buf, sizeof(buf), g_kernel);
+        cnv_text_center(c, y, s, DOS_DIM, buf);
         y += gh + gh / 4;
     }
-    if (g_ram[0])
-        cnv_text_center(c, y, s, COL_DIM, g_ram);
+    if (g_ram[0]) {
+        upcase(buf, sizeof(buf), g_ram);
+        cnv_text_center(c, y, s, DOS_DIM, buf);
+    }
 
-    int row_h = tgh + tgh / 2;
-    int box_w = W * 76 / 100;
-    int box_x = (W - box_w) / 2;
-    int list_y = H * 38 / 100;
+    rh = m.row_h - s * 4;
     for (int i = 0; i < N_ITEMS; i++) {
-        int ry = list_y + i * row_h;
-        if (i == sel) {
-            cnv_rect(c, box_x, ry, box_w, row_h - s * 4, COL_SEL);
-            cnv_rect(c, box_x, ry, 4 * s, row_h - s * 4, COL_GREEN);
-        }
-        int tw = text_w(ts, g_items[i]);
-        uint32_t col = i == sel ? COL_GREEN : COL_DIM;
-        if (i == 1 && !g_alpine_ok)
-            col = COL_RED;
-        cnv_text(c, (W - tw) / 2, ry + (row_h - s * 4 - tgh) / 2, ts, col, g_items[i]);
+        int ry = m.y + i * m.row_h;
+        int ty = ry + (rh - tgh) / 2;
+        uint32_t col = i == sel ? DOS_SEL_FG : DOS_FG;
+
+        if (i == sel)
+            cnv_rect(c, m.x, ry, m.w, rh, DOS_SEL_BG);
+        if (i == 1 && !g_alpine_ok && i != sel)
+            col = DOS_WARN;
+        upcase(buf, sizeof(buf), g_items[i]);
+        if (i == sel)
+            cnv_char(c, m.x + BM_FONT_ADVANCE * s, ty, ts, col, '>');
+        cnv_text(c, m.x + 4 * BM_FONT_ADVANCE * s, ty, ts, col, buf);
     }
 
-    int hy = list_y + N_ITEMS * row_h;
-    int hh = row_h - s * 4;
-    cnv_rect(c, box_x, hy, box_w, hh, COL_PANEL);
-    cnv_rect(c, box_x, hy, 4 * s, hh, COL_GREEN_D);
-    int hw = text_w(ts, "Help");
-    cnv_text(c, (W - hw) / 2, hy + (hh - tgh) / 2, ts, COL_WHITE, "Help");
+    int hy = m.y + N_ITEMS * m.row_h;
+    int bw = 16 * BM_FONT_ADVANCE * ts;
+    if (bw > m.w)
+        bw = m.w;
+    int bx = m.x + (m.w - bw) / 2;
+    cnv_rect(c, bx, hy, bw, rh, DOS_TITLE_BG);
+    cnv_rect(c, bx, hy, bw, 2 * s, DOS_FRAME);
+    cnv_rect(c, bx, hy + rh - 2 * s, bw, 2 * s, DOS_FRAME);
+    cnv_rect(c, bx, hy, 2 * s, rh, DOS_FRAME);
+    cnv_rect(c, bx + bw - 2 * s, hy, 2 * s, rh, DOS_FRAME);
+    cnv_text(c, bx + (bw - text_w(ts, "HELP")) / 2,
+             hy + (rh - tgh) / 2, ts, DOS_BRIGHT, "HELP");
 
-    int fy = H - H / 8;
-    cnv_text_center(c, fy, s, COL_DIM, "VOL +/-  select     POWER  ok");
-    char buf[128];
-    if (seconds_left >= 0) {
-        snprintf(buf, sizeof(buf), "auto Android in %d s", seconds_left);
-        cnv_text_center(c, fy + gh + gh / 2, s, COL_DIM, buf);
+    int fy = f.bottom - 3 * gh;
+    cnv_text_center(c, fy, s, DOS_DIM, "VOL +/- SELECT      POWER OK");
+    if (g_notice[0]) {
+        upcase(buf, sizeof(buf), g_notice);
+        cnv_text_center(c, fy - gh - gh / 2, s, DOS_WARN, buf);
+    } else if (seconds_left >= 0) {
+        snprintf(buf, sizeof(buf), "AUTO ANDROID IN %d S", seconds_left);
+        cnv_text_center(c, fy + gh + gh / 2, s, DOS_FG, buf);
     }
-    if (g_notice[0])
-        cnv_text_center(c, fy - gh - gh / 2, s, COL_RED, g_notice);
 }
 
 static void render_help(canvas *c)
 {
     static const char *lines[] = {
-        "Menu",
-        "VOL + / -     move",
-        "POWER         start",
-        "tap a button  start",
-        "tap Help      this page",
+        "MENU",
+        "VOL + / -     MOVE",
+        "POWER         START",
+        "TAP A BUTTON  START",
+        "TAP HELP      THIS PAGE",
         "",
-        "Alpine console",
-        "tap keys      type",
-        "POWER         Enter",
-        "VOL + / -     up / down",
-        "tap both VOL  keyboard",
-        "hold both VOL back to menu",
+        "ALPINE CONSOLE",
+        "TAP A KEY     TYPE",
+        "POWER         ENTER",
+        "VOL + / -     UP / DOWN",
+        "TAP BOTH VOL  KEYBOARD",
+        "HOLD BOTH VOL BACK TO MENU",
         "",
-        "tap anywhere to return",
+        "TAP ANYWHERE TO RETURN",
     };
-    int W = c->w, H = c->h;
-    int s = ui_scale(W);
-    int ts = s + 1;
+    menu_frame f;
+    int s = ui_scale(c->w);
     int gh = BM_FONT_H * s;
-    int tgh = BM_FONT_H * ts;
-
-    cnv_fill(c, COL_BG);
-    cnv_rect(c, 0, 0, W, 3, COL_PANEL);
-    cnv_rect(c, 0, H - 3, W, 3, COL_PANEL);
-
-    int y = H / 12;
-    cnv_text_center(c, y, ts, COL_WHITE, "Help");
-    y += tgh + gh;
+    int step = gh + gh / 3;
     int n = (int)(sizeof(lines) / sizeof(lines[0]));
+
+    menu_frame_geom(c, &f);
+    draw_menu_frame(c, &f, "HELP");
+
+    int x = f.x + 3 * BM_FONT_ADVANCE * s;
+    int y = f.body_y + ((f.bottom - f.body_y) - n * step) / 2;
     for (int i = 0; i < n; i++) {
-        uint32_t col = COL_DIM;
+        uint32_t col = DOS_FG;
         if (i == 0 || i == 6)
-            col = COL_GREEN;
+            col = DOS_BRIGHT;
         else if (i == n - 1)
-            col = COL_WHITE;
+            col = DOS_DIM;
         if (lines[i][0])
-            cnv_text_center(c, y, s, col, lines[i]);
-        y += gh + gh / 3;
+            cnv_text(c, x, y, s, col, lines[i]);
+        y += step;
     }
 }
 
 static int menu_hit(canvas *c, int x, int y)
 {
-    int W = c->w, H = c->h;
-    int s = ui_scale(W);
-    int tgh = BM_FONT_H * (s + 1);
-    int row_h = tgh + tgh / 2;
-    int box_w = W * 76 / 100;
-    int box_x = (W - box_w) / 2;
-    int list_y = H * 38 / 100;
+    menu_list m;
+    int s = ui_scale(c->w);
 
-    if (x < box_x || x >= box_x + box_w) return -1;
+    menu_list_geom(c, &m);
+    int rh = m.row_h - s * 4;
+    if (x < m.x || x >= m.x + m.w) return -1;
     for (int i = 0; i < N_BUTTONS; i++) {
-        int ry = list_y + i * row_h;
-        if (y >= ry && y < ry + row_h - s * 4) return i;
+        int ry = m.y + i * m.row_h;
+        if (y >= ry && y < ry + rh) return i;
     }
     return -1;
 }
