@@ -57,6 +57,8 @@ static char g_exp_k[MAX_EXPORT][64], g_exp_v[MAX_EXPORT][1024];
 static int g_nexp;
 static int g_w = 540, g_h = 960, g_api = 28;
 static int g_system_image;
+static int g_lower_mounted, g_system_mounted, g_vendor_mounted, g_root_mounted;
+static int g_upperfs_mounted, g_data_bound;
 static int g_w_set, g_h_set, g_api_set;
 static int g_fb = -1;
 static size_t g_fb_page;
@@ -70,6 +72,8 @@ static pid_t g_daemon[3];
 static volatile sig_atomic_t g_quit;
 
 static void write_status(const char *state);
+static int safe_work_path(const char *p);
+static void release_stale(void);
 
 static void logmsg(const char *fmt, ...)
 {
@@ -279,22 +283,30 @@ static int loop_mount(const char *img, int offset, const char *target)
     close(ctl);
     if (num < 0) { logmsg("loop get free: %s", strerror(errno)); return -1; }
     char dev[64];
-    snprintf(dev, sizeof(dev), "/dev/loop%d", num);
+    snprintf(dev, sizeof(dev), "/dev/block/loop%d", num);
     int lfd = open(dev, O_RDWR);
-    if (lfd < 0 && mknod(dev, S_IFBLK | 0600, makedev(7, num)) == 0)
+    if (lfd < 0) {
+        snprintf(dev, sizeof(dev), "/dev/loop%d", num);
         lfd = open(dev, O_RDWR);
+        if (lfd < 0 && mknod(dev, S_IFBLK | 0600, makedev(7, num)) == 0)
+            lfd = open(dev, O_RDWR);
+    }
     int ifd = open(img, O_RDONLY);
     if (lfd < 0 || ifd < 0) { logmsg("loop open %s/%s: %s", dev, img, strerror(errno)); if (lfd >= 0) close(lfd); if (ifd >= 0) close(ifd); return -1; }
     if (ioctl(lfd, LOOP_SET_FD, ifd) < 0) { logmsg("LOOP_SET_FD: %s", strerror(errno)); close(lfd); close(ifd); return -1; }
     struct loop_info64 li;
     memset(&li, 0, sizeof(li));
     li.lo_offset = (uint64_t)offset;
-    li.lo_flags = LO_FLAGS_AUTOCLEAR;
-    ioctl(lfd, LOOP_SET_STATUS64, &li);
+    li.lo_flags = LO_FLAGS_AUTOCLEAR | LO_FLAGS_READ_ONLY;
+    if (ioctl(lfd, LOOP_SET_STATUS64, &li) < 0) {
+        li.lo_flags = LO_FLAGS_AUTOCLEAR;
+        ioctl(lfd, LOOP_SET_STATUS64, &li);
+    }
     close(ifd);
     int rc = mount(dev, target, "ext4", MS_RDONLY, NULL);
     if (rc < 0) rc = mount(dev, target, "erofs", MS_RDONLY, NULL);
     if (rc < 0) logmsg("mount %s: %s", dev, strerror(errno));
+    else g_lower_mounted = 1;
     close(lfd);
     return rc;
 }
@@ -377,12 +389,28 @@ static int prepare_root(const char *img)
         return -1;
     }
     if (!g_work[0]) snprintf(g_work, sizeof(g_work), "/data/local/bootmenu/aemu");
+    if (!safe_work_path(g_work)) {
+        logmsg("unsafe work dir: %s", g_work);
+        return -1;
+    }
+    release_stale();
     snprintf(g_root, sizeof(g_root), "%s/root", g_work);
-    char lower[PATH_MAX], upper[PATH_MAX], wdir[PATH_MAX];
+    /* /data is f2fs with the casefold feature: every dentry carries
+     * DCACHE_OP_HASH, and overlayfs rejects such a filesystem as a layer.
+     * The writable layer therefore lives on tmpfs. Guest /data is bind
+     * mounted from /data so app data still survives a reboot. */
+    char upperfs[PATH_MAX], lower[PATH_MAX], upper[PATH_MAX], wdir[PATH_MAX];
     snprintf(lower, sizeof(lower), "%s/lower", g_work);
-    snprintf(upper, sizeof(upper), "%s/upper", g_work);
-    snprintf(wdir, sizeof(wdir), "%s/work", g_work);
-    mkdir_p(lower); mkdir_p(upper); mkdir_p(wdir); mkdir_p(g_root);
+    snprintf(upperfs, sizeof(upperfs), "%s/upperfs", g_work);
+    mkdir_p(lower); mkdir_p(upperfs); mkdir_p(g_root);
+    if (mount("tmpfs", upperfs, "tmpfs", 0, "mode=0755,size=4g") < 0) {
+        logmsg("tmpfs upper: %s", strerror(errno));
+        return -1;
+    }
+    g_upperfs_mounted = 1;
+    snprintf(upper, sizeof(upper), "%s/upper", upperfs);
+    snprintf(wdir, sizeof(wdir), "%s/work", upperfs);
+    mkdir_p(upper); mkdir_p(wdir);
     int off = find_partition_offset(img);
     if (off < 0) { logmsg("no ext4 filesystem found in %s", img); return -1; }
     if (loop_mount(img, off, lower) < 0) return -1;
@@ -400,18 +428,21 @@ static int prepare_root(const char *img)
             logmsg("overlay mount on system: %s", strerror(errno));
             return -1;
         }
+        g_system_mounted = 1;
         char vdir[PATH_MAX], vup[PATH_MAX], vwk[PATH_MAX], vopts[PATH_MAX * 3];
         snprintf(vdir, sizeof(vdir), "%s/vendor", g_root);
         mkdir_p(vdir);
         struct stat vs;
         if (stat("/vendor", &vs) == 0 && S_ISDIR(vs.st_mode)) {
-            snprintf(vup, sizeof(vup), "%s/vendorup", g_work);
-            snprintf(vwk, sizeof(vwk), "%s/vendorwk", g_work);
+            snprintf(vup, sizeof(vup), "%s/vendorup", upperfs);
+            snprintf(vwk, sizeof(vwk), "%s/vendorwk", upperfs);
             mkdir_p(vup);
             mkdir_p(vwk);
             snprintf(vopts, sizeof(vopts), "lowerdir=/vendor,upperdir=%s,workdir=%s", vup, vwk);
             if (mount("overlay", vdir, "overlay", 0, vopts) < 0)
                 logmsg("vendor overlay: %s", strerror(errno));
+            else
+                g_vendor_mounted = 1;
         }
         const char *ext[] = { "odm", "product", "system_ext" };
         for (unsigned i = 0; i < sizeof(ext) / sizeof(ext[0]); i++) {
@@ -426,6 +457,17 @@ static int prepare_root(const char *img)
     } else if (mount("overlay", g_root, "overlay", 0, opts) < 0) {
         logmsg("overlay mount: %s", strerror(errno));
         return -1;
+    } else {
+        g_root_mounted = 1;
+        char pd[PATH_MAX], gd[PATH_MAX];
+        snprintf(pd, sizeof(pd), "%s/data", g_work);
+        snprintf(gd, sizeof(gd), "%s/data", g_root);
+        mkdir_p(pd);
+        mkdir_p(gd);
+        if (mount(pd, gd, NULL, MS_BIND, NULL) < 0)
+            logmsg("bind guest data: %s", strerror(errno));
+        else
+            g_data_bound = 1;
     }
     const char *dirs[] = { "data", "data/local/tmp", "cache", "dev", "dev/socket",
                            "dev/graphics", "dev/log", "proc", "sys", "mnt", "storage",
@@ -1052,6 +1094,77 @@ static void write_status(const char *state)
     rename(tmp, p);
 }
 
+/* Refuse anything that is not a private work path. A bad g_root of "/" or
+ * "/system" must never reach umount2(), or cleanup would detach the real
+ * system. Everything this program mounts lives under /data. */
+static int safe_work_path(const char *p)
+{
+    if (!p || !p[0]) return 0;
+    if (strncmp(p, "/data/", 6)) return 0;
+    size_t n = strlen(p);
+    if (n < 8 || n >= PATH_MAX) return 0;
+    if (!strcmp(p, "/data/media") || !strcmp(p, "/data/media/0") ||
+        !strcmp(p, "/data/local") || !strcmp(p, "/data/adb"))
+        return 0;
+    if (strstr(p, "/../") || !strcmp(p + n - 3, "/..")) return 0;
+    return 1;
+}
+
+/* Drop layers left behind by a previous run that was killed before cleanup. */
+static void release_stale(void)
+{
+    if (!safe_work_path(g_work)) return;
+    char p[PATH_MAX];
+    snprintf(p, sizeof(p), "%s/root/data", g_work);
+    umount2(p, MNT_DETACH);
+    snprintf(p, sizeof(p), "%s/root/system", g_work);
+    umount2(p, MNT_DETACH);
+    snprintf(p, sizeof(p), "%s/root", g_work);
+    umount2(p, MNT_DETACH);
+    snprintf(p, sizeof(p), "%s/upperfs", g_work);
+    umount2(p, MNT_DETACH);
+    snprintf(p, sizeof(p), "%s/lower", g_work);
+    umount2(p, MNT_DETACH);
+}
+
+static void release_mounts(void)
+{
+    if (!safe_work_path(g_root) || !safe_work_path(g_work)) {
+        logmsg("refusing to release mounts outside /data work paths");
+        return;
+    }
+    char p[PATH_MAX];
+    if (g_data_bound) {
+        snprintf(p, sizeof(p), "%s/data", g_root);
+        umount2(p, MNT_DETACH);
+        g_data_bound = 0;
+    }
+    if (g_vendor_mounted) {
+        snprintf(p, sizeof(p), "%s/vendor", g_root);
+        umount2(p, MNT_DETACH);
+        g_vendor_mounted = 0;
+    }
+    if (g_system_mounted) {
+        snprintf(p, sizeof(p), "%s/system", g_root);
+        umount2(p, MNT_DETACH);
+        g_system_mounted = 0;
+    }
+    if (g_root_mounted) {
+        umount2(g_root, MNT_DETACH);
+        g_root_mounted = 0;
+    }
+    if (g_upperfs_mounted) {
+        snprintf(p, sizeof(p), "%s/upperfs", g_work);
+        umount2(p, MNT_DETACH);
+        g_upperfs_mounted = 0;
+    }
+    if (g_lower_mounted) {
+        snprintf(p, sizeof(p), "%s/lower", g_work);
+        umount2(p, MNT_DETACH);
+        g_lower_mounted = 0;
+    }
+}
+
 static void cleanup(void)
 {
     for (int i = 0; i < g_nsvc; i++) if (g_svc[i].pid > 0) kill(g_svc[i].pid, SIGTERM);
@@ -1059,6 +1172,7 @@ static void cleanup(void)
     usleep(300000);
     for (int i = 0; i < g_nsvc; i++) if (g_svc[i].pid > 0) kill(g_svc[i].pid, SIGKILL);
     for (int i = 0; i < 3; i++) if (g_daemon[i] > 0) kill(g_daemon[i], SIGKILL);
+    release_mounts();
     if (g_props) pa_close(g_props);
     write_status("STOPPED");
 }
@@ -1094,7 +1208,7 @@ int main(int argc, char **argv)
     if (!g_module[0]) snprintf(g_module, sizeof(g_module), "/data/adb/modules/oneui9_bootmenu");
     if (g_w < 1 || g_h < 1) { g_w = 540; g_h = 960; }
 
-    if (prepare_root(img) < 0) return 1;
+    if (prepare_root(img) < 0) { release_mounts(); return 1; }
     char meta[PATH_MAX];
     struct stat mst;
     snprintf(meta, sizeof(meta), "%s/image.json", img);
@@ -1138,6 +1252,7 @@ int main(int argc, char **argv)
             for (int a = 0; a < g_svc[i].argc; a++) printf(" %s", g_svc[i].argv[a]);
             putchar('\n');
         }
+        release_mounts();
         return 0;
     }
 
