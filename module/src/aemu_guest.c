@@ -515,6 +515,14 @@ static void svc_simple(const char *name, const char *prog, int uid, int gid, int
     if (s) svc_arg(s, prog);
 }
 
+static void svc_sock(service *s, const char *name, const char *mode)
+{
+    if (!s || s->nsock >= MAX_SOCK) return;
+    snprintf(s->sock[s->nsock].name, sizeof(s->sock[0].name), "%s", name);
+    snprintf(s->sock[s->nsock].mode, sizeof(s->sock[0].mode), "%s", mode);
+    s->nsock++;
+}
+
 static int file_ok(const char *rel)
 {
     char p[PATH_MAX];
@@ -713,25 +721,71 @@ static int parse_image_services(void)
     return n;
 }
 
+static void build_default_services(void)
+{
+    service *s;
+    svc_simple("servicemanager", "/system/bin/servicemanager", 0, 0, 1500);
+    if (g_api >= 26 && file_ok("system/bin/hwservicemanager")) {
+        s = svc_new("hwservicemanager", 0, 0, 800);
+        svc_arg(s, "/system/bin/hwservicemanager");
+        svc_sock(s, "hwservicemanager", "0660");
+    }
+    if (g_api >= 26 && file_ok("system/bin/vndservicemanager")) {
+        s = svc_new("vndservicemanager", 0, 0, 500);
+        svc_arg(s, "/system/bin/vndservicemanager");
+        svc_arg(s, "/dev/vndbinder");
+    }
+    if (g_api >= 14 && file_ok("system/bin/surfaceflinger"))
+        svc_simple("surfaceflinger", "/system/bin/surfaceflinger", 0, 0, 2000);
+    if (file_ok("system/bin/healthd"))
+        svc_simple("healthd", "/system/bin/healthd", 0, 0, 500);
+    if (file_ok("system/bin/keystore")) {
+        s = svc_new("keystore", 0, 0, 300);
+        svc_arg(s, "/system/bin/keystore");
+        svc_arg(s, "/data/misc/keystore");
+        if (g_api <= 17) svc_sock(s, "keystore", "0666");
+    }
+    if (file_ok("system/bin/installd")) {
+        s = svc_new("installd", 0, 0, 300);
+        svc_arg(s, "/system/bin/installd");
+        if (g_api < 26) svc_sock(s, "installd", "0600");
+    }
+    if (file_ok("system/bin/netd")) {
+        s = svc_new("netd", 0, 0, 500);
+        svc_arg(s, "/system/bin/netd");
+        if (g_api >= 14 && g_api < 29) {
+            svc_sock(s, "netd", "0660");
+            svc_sock(s, "dnsproxyd", "0660");
+            svc_sock(s, "mdns", "0660");
+        }
+    }
+    if (g_api >= 11 && file_ok("system/bin/drmserver"))
+        svc_simple("drmserver", "/system/bin/drmserver", 0, 0, 500);
+    if (file_ok("system/bin/mediaserver"))
+        svc_simple("mediaserver", "/system/bin/mediaserver", 0, 0, 1000);
+
+    const char *app = file_ok("system/bin/app_process64") ? "/system/bin/app_process64" :
+                      file_ok("system/bin/app_process") ? "/system/bin/app_process" : NULL;
+    if (app) {
+        s = svc_new("zygote", 0, 0, 0);
+        svc_arg(s, app);
+        svc_arg(s, "-Xzygote");
+        svc_arg(s, "/system/bin");
+        svc_arg(s, "--zygote");
+        svc_arg(s, "--start-system-server");
+        if (g_api >= 29) svc_arg(s, "--socket-name=zygote");
+        svc_sock(s, "zygote", "0666");
+        if (g_api >= 29) svc_sock(s, "usap_pool_primary", "0660");
+    }
+}
+
 static void start_all(void)
 {
     int n = parse_image_services();
     if (n > 0) {
         logmsg("image: %d services from image.json", g_nsvc);
     } else {
-        svc_simple("servicemanager", "/system/bin/servicemanager", 0, 0, 800);
-        if (g_api >= 26 && file_ok("system/bin/hwservicemanager"))
-            svc_simple("hwservicemanager", "/system/bin/hwservicemanager", 0, 0, 500);
-        if (g_api >= 26 && file_ok("system/bin/vndservicemanager"))
-            svc_simple("vndservicemanager", "/system/bin/vndservicemanager", 0, 0, 500);
-        if (file_ok("vendor/bin/hw/android.hardware.graphics.allocator@2.0-service"))
-            svc_simple("allocator", "/vendor/bin/hw/android.hardware.graphics.allocator@2.0-service", 0, 0, 400);
-        if (file_ok("vendor/bin/hw/android.hardware.graphics.composer@2.1-service"))
-            svc_simple("composer", "/vendor/bin/hw/android.hardware.graphics.composer@2.1-service", 0, 0, 700);
-        if (file_ok("system/bin/surfaceflinger"))
-            svc_simple("surfaceflinger", "/system/bin/surfaceflinger", 0, 0, 1200);
-        if (file_ok("system/bin/bootanimation"))
-            svc_simple("bootanim", "/system/bin/bootanimation", 1003, 1003, 0);
+        build_default_services();
     }
 
     for (int i = 0; i < g_nsvc; i++) {
@@ -980,7 +1034,7 @@ int main(int argc, char **argv)
         printf("sdk=%s\n", pa_get(g_props, "ro.build.version.sdk", v, sizeof(v)) ? v : "?");
         printf("release=%s\n", pa_get(g_props, "ro.build.version.release", v, sizeof(v)) ? v : "?");
         printf("model=%s\n", pa_get(g_props, "ro.product.model", v, sizeof(v)) ? v : "?");
-        parse_image_services();
+        if (!parse_image_services()) build_default_services();
         printf("services=%d\n", g_nsvc);
         for (int i = 0; i < g_nsvc; i++) {
             printf("  %s uid=%d gid=%d delay=%d sockets=%d", g_svc[i].name,
