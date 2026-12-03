@@ -2194,14 +2194,13 @@ static void fm_geom(canvas *c, int *x, int *w, int *y, int *row_h, int *rows)
     if (*rows < 3) *rows = 3;
 }
 
-static int fm_row_at(canvas *c, int px, int py)
+static int fm_row_at(canvas *c, fm_state *s, int px, int py)
 {
     int x, w, y, rh, rows;
     fm_geom(c, &x, &w, &y, &rh, &rows);
-    (void)rows;
     if (px < x || px >= x + w) return -1;
-    if (py < y) return -1;
-    return (py - y) / rh;
+    if (py < y || py >= y + rows * rh) return -1;
+    return s->top + (py - y) / rh;
 }
 
 static void fm_draw_rows(canvas *c, fm_state *s, int nrows, const char **label, const char **value)
@@ -3086,7 +3085,7 @@ static int fm_run(canvas *c, fm_state *s)
                     continue;
                 }
                 if (s->state == FM_HELP) { s->state = FM_LIST; dirty = 1; continue; }
-                int hit = fm_row_at(c, x, y);
+                int hit = fm_row_at(c, s, x, y);
                 if (hit < 0) { dirty = 1; continue; }
                 if (s->state == FM_LIST) {
                     if (hit == 0) {
@@ -3104,7 +3103,11 @@ static int fm_run(canvas *c, fm_state *s)
                         fm_open_selected(s);
                     }
                 } else {
-                    if (hit >= 0 && hit < 8) s->sel = hit;
+                    int limit = 8;
+                    if (s->state == FM_GENERAL) limit = 3;
+                    else if (s->state == FM_ACTION) limit = s->is_dir ? 3 : 4;
+                    else if (s->state != FM_EMU) limit = 2;
+                    if (hit >= 0 && hit < limit) s->sel = hit;
                     if (s->state == FM_GENERAL || s->state == FM_EMU)
                         goto short_power;
                     goto tap_activate;
@@ -3662,8 +3665,8 @@ static int alpine_console(canvas *c)
 
 #define MENU_ANDROID 0
 #define MENU_ALPINE  1
-#define MENU_TIMEOUT 2
-#define MENU_FILEMANAGER 3
+#define MENU_FILEMANAGER 2
+#define MENU_TIMEOUT 4
 
 static int menu_run(canvas *c, int timeout)
 {
