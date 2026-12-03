@@ -1857,7 +1857,7 @@ static void render_keyboard(canvas *c)
 
 /* ---- file manager and emulator front end ---- */
 
-static const char *g_fm_root = "/sdcard";
+static const char *g_fm_root = "/data/media/0";
 static const char *g_data_dir = "/data/local/bootmenu";
 static const char *g_mod_dir = "/data/adb/modules/oneui9_bootmenu";
 
@@ -2326,7 +2326,7 @@ static void fm_render_list(canvas *c, fm_state *s)
     snprintf(buf, sizeof(buf), "SORT: %s", sort_name(g_fm_sort));
     cnv_text(c, x, f.bottom - 3 * gh, scl, DOS_DIM, buf);
     cnv_text_fit_center(c, f.bottom - 2 * gh, scl, DOS_DIM,
-                        "POWER OPEN   HOLD POWER INFO   BOTH VOL BACK");
+                        "POWER OPEN   HOLD POWER INFO   HOLD BOTH VOL EXIT");
 
     free(sizes);
     free(label);
@@ -2346,7 +2346,7 @@ static void fm_render_general(canvas *c, fm_state *s)
 
     int gh = BM_FONT_H * ui_scale(c->w);
     cnv_text_center(c, f.bottom - 2 * gh, ui_scale(c->w), DOS_DIM,
-                    "POWER APPLY   BOTH VOL BACK");
+                    "POWER APPLY   HOLD BOTH VOL EXIT");
 }
 
 static void fm_render_help(canvas *c)
@@ -2357,7 +2357,8 @@ static void fm_render_help(canvas *c)
         "VOL + / -     MOVE",
         "POWER         OPEN",
         "HOLD POWER    RENAME / DELETE",
-        "BOTH VOL      BACK",
+        "BOTH VOL      BACK ONE LEVEL",
+        "HOLD BOTH VOL EXIT",
         "",
         "FOLDERS FIRST, THEN FILES.",
         "SORTING LIVES IN [GENERAL].",
@@ -2403,7 +2404,7 @@ static void fm_render_action(canvas *c, fm_state *s)
     snprintf(buf, sizeof(buf), "%.60s", s->file);
     cnv_text_center(c, f.bottom - 3 * gh, ui_scale(c->w), DOS_DIM, buf);
     cnv_text_center(c, f.bottom - 2 * gh, ui_scale(c->w), DOS_DIM,
-                    "POWER SELECT   BOTH VOL BACK");
+                    "POWER SELECT   HOLD BOTH VOL EXIT");
 }
 
 static void fm_render_confirm(canvas *c, fm_state *s, int running)
@@ -2425,7 +2426,7 @@ static void fm_render_confirm(canvas *c, fm_state *s, int running)
     snprintf(buf, sizeof(buf), "%s....IMG", name);
     cnv_text_center(c, f.body_y + 9 * gh, scl, DOS_FG, buf);
     cnv_text_center(c, f.body_y + 11 * gh, scl, DOS_FG, "VIA AEMULATOR");
-    cnv_text_fit_center(c, f.bottom - 2 * gh, scl, DOS_DIM, "POWER SELECT   BOTH VOL BACK");
+    cnv_text_fit_center(c, f.bottom - 2 * gh, scl, DOS_DIM, "POWER SELECT   HOLD BOTH VOL EXIT");
 }
 
 static void fm_render_rename(canvas *c, fm_state *s)
@@ -2509,7 +2510,7 @@ static void fm_render_save(canvas *c, fm_state *s)
     fm_draw_rows(c, s, 2, labels, v);
     cnv_text_center(c, f.body_y + 6 * gh, scl, DOS_FG, "SAVE FOR THIS FIRMWARE");
     cnv_text_center(c, f.body_y + 8 * gh, scl, DOS_FG, "OR AS A GLOBAL SETTING?");
-    cnv_text_fit_center(c, f.bottom - 2 * gh, scl, DOS_DIM, "POWER SELECT   BOTH VOL BACK");
+    cnv_text_fit_center(c, f.bottom - 2 * gh, scl, DOS_DIM, "POWER SELECT   HOLD BOTH VOL EXIT");
 }
 
 static void fm_render_wipe(canvas *c, fm_state *s)
@@ -2526,7 +2527,7 @@ static void fm_render_wipe(canvas *c, fm_state *s)
     fm_draw_rows(c, s, 2, labels, v);
     snprintf(buf, sizeof(buf), "WIPE DATA FOR %.40s ?", s->file);
     cnv_text_center(c, f.body_y + 6 * gh, scl, DOS_WARN, buf);
-    cnv_text_fit_center(c, f.bottom - 2 * gh, scl, DOS_DIM, "POWER SELECT   BOTH VOL BACK");
+    cnv_text_fit_center(c, f.bottom - 2 * gh, scl, DOS_DIM, "POWER SELECT   HOLD BOTH VOL EXIT");
 }
 
 static void fm_render_delete(canvas *c, fm_state *s)
@@ -2543,7 +2544,7 @@ static void fm_render_delete(canvas *c, fm_state *s)
     fm_draw_rows(c, s, 2, labels, v);
     snprintf(buf, sizeof(buf), "DELETE %.46s ?", s->file);
     cnv_text_center(c, f.body_y + 6 * gh, scl, DOS_WARN, buf);
-    cnv_text_fit_center(c, f.bottom - 2 * gh, scl, DOS_DIM, "POWER SELECT   BOTH VOL BACK");
+    cnv_text_fit_center(c, f.bottom - 2 * gh, scl, DOS_DIM, "POWER SELECT   HOLD BOTH VOL EXIT");
 }
 
 static void fm_render(canvas *c, fm_state *s)
@@ -3081,6 +3082,7 @@ static int fm_run(canvas *c, fm_state *s)
     int power_down = 0;
     long long power_at = 0;
     int vol_up = 0, vol_down = 0, chord = 0, chord_fired = 0;
+    long long chord_start = 0;
 
     touch_flush();
     while (!s->done) {
@@ -3174,17 +3176,16 @@ static int fm_run(canvas *c, fm_state *s)
                 if (vol_up && vol_down && !chord) {
                     chord = 1;
                     chord_fired = 0;
-                    long long t = now_ms();
-                    (void)t;
+                    chord_start = now_ms();
                 }
             } else if (e->value == 0) {
                 *st = 0;
                 if (chord) {
-                    if (!chord_fired) {
-                        chord_fired = 1;
-                        goto go_back;
-                    }
+                    int quick = !chord_fired;
                     chord = 0;
+                    chord_fired = 0;
+                    if (quick) goto go_back;
+                    continue;
                 }
                 if (s->state == FM_LIST || s->state == FM_GENERAL) {
                     int count = s->state == FM_LIST ? s->n + 2 : 3;
@@ -3209,6 +3210,13 @@ static int fm_run(canvas *c, fm_state *s)
                     dirty = 1;
                 }
             }
+        }
+
+        if (chord && !chord_fired && now_ms() - chord_start >= 700) {
+            bm_log("file manager: both volume keys held - back to menu");
+            s->done = 1;
+            dirty = 1;
+            continue;
         }
 
         if (s->state == FM_RENAME && g_kb_done) {
@@ -3384,8 +3392,7 @@ go_back:
         vol_up = vol_down = 0;
         if (s->state == FM_HELP) { s->done = 1; }
         else if (s->state == FM_LIST) {
-            if (!strcmp(s->cwd, g_fm_root)) { s->done = 1; }
-            else {
+            if (strcmp(s->cwd, g_fm_root)) {
                 char up[PATH_MAX];
                 snprintf(up, sizeof(up), "%s/..", s->cwd);
                 fm_load(s, up);
@@ -3414,16 +3421,11 @@ static int file_manager(canvas *c)
 {
     fm_state s;
 
-    struct stat st;
-
     memset(&s, 0, sizeof(s));
     s.state = FM_HELP;
     s.sel = 0;
     emu_store_load(&s.store);
     fm_sort_file();
-    if (stat(g_fm_root, &st) < 0 && !strcmp(g_fm_root, "/sdcard") &&
-        stat("/data/media/0", &st) == 0)
-        g_fm_root = "/data/media/0";
     fm_load(&s, g_fm_root);
     s.state = FM_HELP;
 
