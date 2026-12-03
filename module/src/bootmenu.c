@@ -30,6 +30,7 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <netinet/in.h>
+#include <linux/input.h>
 #include <arpa/inet.h>
 
 #include "font.h"
@@ -306,6 +307,9 @@ static void cnv_text_fit_center(canvas *c, int y, int scale, uint32_t rgb, const
 static const char *g_title = DEF_TITLE;
 static const char *g_alpine_root = DEF_ALPINE;
 static const char *g_vibepath = "/sys/class/timed_output/vibrator/enable";
+static int g_vib_fd = -1;
+static int g_vib_effect = -1;
+static int g_vib_tried;
 static const char *g_notice = "";
 static char g_notice_buf[PATH_MAX + 48];
 static int g_soft = 0;
@@ -1123,18 +1127,91 @@ static int input_pending(void)
     return poll(pfds, (nfds_t)np, 0) > 0;
 }
 
+static int vib_ff_open(void)
+{
+    if (g_vib_tried) return g_vib_fd;
+    g_vib_tried = 1;
+
+    DIR *d = opendir("/dev/input");
+    if (!d) return -1;
+    int fallback = -1;
+    char picked[64] = "";
+    struct dirent *de;
+    while ((de = readdir(d))) {
+        if (strncmp(de->d_name, "event", 5)) continue;
+        char path[280], name[64] = "?";
+        snprintf(path, sizeof(path), "/dev/input/%s", de->d_name);
+        int fd = open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) continue;
+        unsigned char ff[16];
+        memset(ff, 0, sizeof(ff));
+        if (ioctl(fd, BM_EVIOCGBIT_EV(EV_FF, sizeof(ff)), ff) < 0 ||
+            !key_present(ff, FF_CONSTANT)) {
+            close(fd);
+            continue;
+        }
+        ioctl(fd, _IOC(_IOC_READ, 'E', 0x06, sizeof(name) - 1), name);
+        if (strstr(name, "vibrator")) {
+            if (fallback >= 0) close(fallback);
+            g_vib_fd = fd;
+            snprintf(picked, sizeof(picked), "%s", name);
+            break;
+        }
+        if (fallback < 0) {
+            fallback = fd;
+            snprintf(picked, sizeof(picked), "%s", name);
+        } else {
+            close(fd);
+        }
+    }
+    closedir(d);
+    if (g_vib_fd < 0) g_vib_fd = fallback;
+    if (g_vib_fd >= 0) bm_log("vibe: force feedback %s", picked);
+    return g_vib_fd;
+}
+
+static int vib_ff_play(void)
+{
+    if (vib_ff_open() < 0) return -1;
+    if (g_vib_effect < 0) {
+        struct ff_effect e;
+        memset(&e, 0, sizeof(e));
+        e.type = FF_CONSTANT;
+        e.id = -1;
+        e.replay.length = 60;
+        e.u.constant.level = 0x4000;
+        if (ioctl(g_vib_fd, EVIOCSFF, &e) < 0) {
+            bm_log("vibe: EVIOCSFF %s", strerror(errno));
+            return -1;
+        }
+        g_vib_effect = e.id;
+    }
+    struct input_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.type = EV_FF;
+    ev.code = (uint16_t)g_vib_effect;
+    ev.value = 1;
+    if (write(g_vib_fd, &ev, sizeof(ev)) != (ssize_t)sizeof(ev)) {
+        bm_log("vibe: play %s", strerror(errno));
+        return -1;
+    }
+    return 0;
+}
+
 static void buzz(const char *path)
 {
-    if (!path || !path[0]) return;
-    int fd = open(path, O_WRONLY);
-    if (fd < 0) {
-        bm_log("vibe: %s not available (%s)", path, strerror(errno));
-        return;
+    if (path && path[0]) {
+        int fd = open(path, O_WRONLY);
+        if (fd >= 0) {
+            ssize_t r = write(fd, "150\n", 4);
+            (void)r;
+            close(fd);
+            bm_log("vibe: haptic ack sent (%s)", path);
+            return;
+        }
     }
-    ssize_t r = write(fd, "150\n", 4);
-    (void)r;
-    close(fd);
-    bm_log("vibe: haptic ack sent (%s)", path);
+    if (vib_ff_play() == 0) return;
+    bm_log("vibe: no vibrator");
 }
 
 static int ui_scale(int w)
