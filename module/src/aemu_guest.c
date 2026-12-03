@@ -32,11 +32,16 @@
 #define MAX_SVC 32
 #define MAX_CONN 8
 
+#define MAX_ARGV 16
+#define MAX_SOCK 10
+
 typedef struct {
     char name[64];
-    char prog[PATH_MAX];
-    char arg[PATH_MAX];
-    int uid, gid;
+    char *argv[MAX_ARGV];
+    int argc;
+    int uid, gid, delay;
+    struct { char name[40]; char mode[24]; } sock[MAX_SOCK];
+    int nsock;
     pid_t pid;
 } service;
 
@@ -44,6 +49,11 @@ static char g_root[PATH_MAX];
 static char g_work[PATH_MAX];
 static char g_module[PATH_MAX];
 static char g_engine[PATH_MAX];
+static char g_image_dir[PATH_MAX];
+#define MAX_EXPORT 48
+static char g_bootclasspath[8192];
+static char g_exp_k[MAX_EXPORT][64], g_exp_v[MAX_EXPORT][1024];
+static int g_nexp;
 static int g_w = 540, g_h = 960, g_api = 28;
 static int g_w_set, g_h_set, g_api_set;
 static int g_fb = -1;
@@ -56,6 +66,8 @@ static service g_svc[MAX_SVC];
 static int g_nsvc;
 static pid_t g_daemon[3];
 static volatile sig_atomic_t g_quit;
+
+static void write_status(const char *state);
 
 static void logmsg(const char *fmt, ...)
 {
@@ -352,19 +364,29 @@ static int find_engine(void)
 
 static void setenvf(char ***env, const char *fmt, ...)
 {
-    char buf[PATH_MAX * 2];
+    char buf[PATH_MAX * 2], *eq;
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
+    eq = strchr(buf, '=');
+    size_t kl = 0;
+    if (eq) kl = (size_t)(eq - buf);
     size_t n = 0;
-    while ((*env)[n]) n++;
+    while ((*env)[n]) {
+        if (kl && !strncmp((*env)[n], buf, kl) && (*env)[n][kl] == '=') {
+            free((*env)[n]);
+            (*env)[n] = strdup(buf);
+            return;
+        }
+        n++;
+    }
     *env = realloc(*env, (n + 2) * sizeof(char *));
     (*env)[n] = strdup(buf);
     (*env)[n + 1] = NULL;
 }
 
-static char **build_env(int uid, int gid)
+static char **build_env(service *s)
 {
     char **e = calloc(1, sizeof(char *));
     if (!e) return NULL;
@@ -386,43 +408,61 @@ static char **build_env(int uid, int gid)
     setenvf(&e, "AEMU64_INPUT=%s/input.sock", g_work);
     setenvf(&e, "AEMU64_FB=%dx%d", g_w, g_h);
     setenvf(&e, "AEMU64_CRASH=1");
-    if (uid) setenvf(&e, "AEMU64_ID=%d,%d", uid, gid ? gid : uid);
+    if (s->uid) setenvf(&e, "AEMU64_ID=%d,%d", s->uid, s->gid ? s->gid : s->uid);
+    for (int i = 0; i < s->nsock; i++)
+        setenvf(&e, "AEMU64_SOCK_%s=%s/sock/%s.sock,%s", s->sock[i].name, g_work,
+                s->sock[i].name, s->sock[i].mode);
+    for (int i = 0; i < g_nexp; i++) setenvf(&e, "%s=%s", g_exp_k[i], g_exp_v[i]);
+    if (g_bootclasspath[0]) setenvf(&e, "BOOTCLASSPATH=%s", g_bootclasspath);
     return e;
 }
 
-static int spawn(const char *name, const char *prog, const char *arg, int uid, int gid)
+static int spawn(service *s)
 {
     char logp[PATH_MAX];
-    if (!g_engine[0]) return -1;
+    if (!g_engine[0] || !s->argc) return -1;
     pid_t pid = fork();
-    if (pid < 0) { logmsg("fork %s: %s", name, strerror(errno)); return -1; }
+    if (pid < 0) { logmsg("fork %s: %s", s->name, strerror(errno)); return -1; }
     if (pid == 0) {
-        snprintf(logp, sizeof(logp), "%s/%s.log", g_work, name);
+        snprintf(logp, sizeof(logp), "%s/%s.log", g_work, s->name);
         int fd = open(logp, O_WRONLY | O_CREAT | O_APPEND, 0644);
         if (fd >= 0) { dup2(fd, 1); dup2(fd, 2); if (fd > 2) close(fd); }
-        char *argv[8];
+        char *av[MAX_ARGV + 4];
         int n = 0;
-        argv[n++] = g_engine;
-        argv[n++] = (char *)prog;
-        if (arg && *arg) argv[n++] = (char *)arg;
-        argv[n] = NULL;
-        char **env = build_env(uid, gid);
-        execve(g_engine, argv, env);
+        av[n++] = g_engine;
+        av[n++] = s->argv[0];
+        for (int i = 0; i < s->argc; i++) av[n++] = s->argv[i];
+        av[n] = NULL;
+        char **env = build_env(s);
+        execve(g_engine, av, env);
         _exit(127);
     }
-    logmsg("started %s pid %d", name, (int)pid);
+    logmsg("started %s pid %d", s->name, (int)pid);
     return pid;
 }
 
-static void svc_add(const char *name, const char *prog, const char *arg, int uid, int gid)
+static service *svc_new(const char *name, int uid, int gid, int delay)
 {
-    if (g_nsvc >= MAX_SVC) return;
+    if (g_nsvc >= MAX_SVC) return NULL;
     service *s = &g_svc[g_nsvc++];
     memset(s, 0, sizeof(*s));
     snprintf(s->name, sizeof(s->name), "%s", name);
-    snprintf(s->prog, sizeof(s->prog), "%s", prog);
-    if (arg) snprintf(s->arg, sizeof(s->arg), "%s", arg);
-    s->uid = uid; s->gid = gid;
+    s->uid = uid;
+    s->gid = gid;
+    s->delay = delay;
+    return s;
+}
+
+static void svc_arg(service *s, const char *a)
+{
+    if (s->argc >= MAX_ARGV) return;
+    s->argv[s->argc++] = strdup(a);
+}
+
+static void svc_simple(const char *name, const char *prog, int uid, int gid, int delay)
+{
+    service *s = svc_new(name, uid, gid, delay);
+    if (s) svc_arg(s, prog);
 }
 
 static int file_ok(const char *rel)
@@ -430,6 +470,225 @@ static int file_ok(const char *rel)
     char p[PATH_MAX];
     snprintf(p, sizeof(p), "%s/%s", g_root, rel);
     return access(p, X_OK) == 0;
+}
+
+/* --- minimal JSON reader for the importer's image.json --- */
+
+static const char *jskip(const char *p)
+{
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    return p;
+}
+
+static const char *jstring(const char *p, char *out, size_t n)
+{
+    size_t k = 0;
+    p++;
+    while (*p && *p != '"') {
+        char c = *p++;
+        if (c == '\\' && *p) c = *p++;
+        if (k + 1 < n) out[k++] = c;
+    }
+    out[k] = 0;
+    return *p ? p + 1 : p;
+}
+
+static const char *jskipval(const char *p);
+
+static void parse_image_meta(void)
+{
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/image.json", g_image_dir);
+    char *json = read_text(path);
+    if (!json) return;
+    const char *p = strstr(json, "\"bootclasspath\"");
+    if (p && (p = strchr(p, ':'))) {
+        p = jskip(p + 1);
+        if (*p == '"') jstring(p, g_bootclasspath, sizeof(g_bootclasspath));
+    }
+    p = strstr(json, "\"exports\"");
+    if (p && (p = strchr(p, ':'))) {
+        p = jskip(p + 1);
+        if (*p == '{') {
+            p = jskip(p + 1);
+            while (*p && *p != '}' && g_nexp < MAX_EXPORT) {
+                char k[64], v[1024];
+                if (*p != '"') { p++; continue; }
+                p = jstring(p, k, sizeof(k));
+                p = jskip(p);
+                if (*p == ':') p++;
+                p = jskip(p);
+                if (*p == '"') {
+                    p = jstring(p, v, sizeof(v));
+                    if (strcmp(k, "PATH") && strcmp(k, "LD_LIBRARY_PATH") &&
+                        strcmp(k, "BOOTCLASSPATH") && strcmp(k, "LD_PRELOAD")) {
+                        snprintf(g_exp_k[g_nexp], sizeof(g_exp_k[0]), "%s", k);
+                        snprintf(g_exp_v[g_nexp], sizeof(g_exp_v[0]), "%s", v);
+                        g_nexp++;
+                    }
+                } else {
+                    p = jskipval(p);
+                }
+                p = jskip(p);
+                if (*p == ',') p++;
+            }
+        }
+    }
+    free(json);
+}
+
+static const char *jskipval(const char *p)
+{
+    p = jskip(p);
+    if (*p == '"') return jstring(p, (char[1]){0}, 1);
+    if (*p == '{' || *p == '[') {
+        char open = *p, close = open == '{' ? '}' : ']';
+        int d = 0;
+        while (*p) {
+            if (*p == '"') { p = jstring(p, (char[1]){0}, 1); continue; }
+            if (*p == open) d++;
+            else if (*p == close && --d == 0) return p + 1;
+            p++;
+        }
+        return p;
+    }
+    while (*p && *p != ',' && *p != '}' && *p != ']') p++;
+    return p;
+}
+
+static const char *jobject_end(const char *p)
+{
+    int d = 0;
+    while (*p) {
+        if (*p == '"') { p = jstring(p, (char[1]){0}, 1); continue; }
+        if (*p == '{') d++;
+        else if (*p == '}' && --d == 0) return p;
+        p++;
+    }
+    return p;
+}
+
+static void parse_service(const char *p, const char *end)
+{
+    service *s = svc_new("", 0, 0, 0);
+    char key[64];
+    if (!s) return;
+    p = jskip(p + 1);
+    while (p < end) {
+        p = jskip(p);
+        if (p >= end || *p != '"') break;
+        p = jstring(p, key, sizeof(key));
+        p = jskip(p);
+        if (*p == ':') p++;
+        p = jskip(p);
+        if (!strcmp(key, "argv") && *p == '[') {
+            p++;
+            while (*p && *p != ']') {
+                p = jskip(p);
+                if (*p == '"') {
+                    char a[PATH_MAX];
+                    p = jstring(p, a, sizeof(a));
+                    if (!s->argc && !s->name[0]) {
+                        const char *b = strrchr(a, '/');
+                        snprintf(s->name, sizeof(s->name), "%s", b ? b + 1 : a);
+                    }
+                    svc_arg(s, a);
+                } else {
+                    p = jskipval(p);
+                }
+                p = jskip(p);
+                if (*p == ',') p++;
+            }
+            if (*p == ']') p++;
+        } else if (!strcmp(key, "sockets") && *p == '{') {
+            p = jskip(p + 1);
+            while (*p && *p != '}' && s->nsock < MAX_SOCK) {
+                char n[40], m[24];
+                p = jskip(p);
+                p = jstring(p, n, sizeof(n));
+                p = jskip(p);
+                if (*p == ':') p++;
+                p = jskip(p);
+                p = jstring(p, m, sizeof(m));
+                snprintf(s->sock[s->nsock].name, sizeof(s->sock[0].name), "%s", n);
+                snprintf(s->sock[s->nsock].mode, sizeof(s->sock[0].mode), "%s", m);
+                s->nsock++;
+                p = jskip(p);
+                if (*p == ',') p++;
+            }
+            if (*p == '}') p++;
+        } else if (!strcmp(key, "name")) {
+            p = jstring(p, s->name, sizeof(s->name));
+        } else if (!strcmp(key, "uid")) {
+            s->uid = atoi(p);
+            p = jskipval(p);
+        } else if (!strcmp(key, "gid")) {
+            s->gid = atoi(p);
+            p = jskipval(p);
+        } else if (!strcmp(key, "delayMs")) {
+            s->delay = atoi(p);
+            p = jskipval(p);
+        } else {
+            p = jskipval(p);
+        }
+        p = jskip(p);
+        if (*p == ',') p++;
+    }
+    if (!s->argc) g_nsvc--;
+}
+
+static int parse_image_services(void)
+{
+    char path[PATH_MAX], *json;
+    const char *p, *end;
+    int n = 0;
+    snprintf(path, sizeof(path), "%s/image.json", g_image_dir);
+    json = read_text(path);
+    if (!json) return 0;
+    p = strstr(json, "\"services\"");
+    if (!p || !(p = strchr(p, '['))) { free(json); return 0; }
+    p++;
+    while (*p) {
+        p = jskip(p);
+        if (*p == ']') break;
+        if (*p != '{') { p++; continue; }
+        end = jobject_end(p);
+        parse_service(p, end);
+        n++;
+        p = end + 1;
+        p = jskip(p);
+        if (*p == ',') p++;
+    }
+    free(json);
+    return n;
+}
+
+static void start_all(void)
+{
+    int n = parse_image_services();
+    if (n > 0) {
+        logmsg("image: %d services from image.json", g_nsvc);
+    } else {
+        svc_simple("servicemanager", "/system/bin/servicemanager", 0, 0, 800);
+        if (g_api >= 26 && file_ok("system/bin/hwservicemanager"))
+            svc_simple("hwservicemanager", "/system/bin/hwservicemanager", 0, 0, 500);
+        if (g_api >= 26 && file_ok("system/bin/vndservicemanager"))
+            svc_simple("vndservicemanager", "/system/bin/vndservicemanager", 0, 0, 500);
+        if (file_ok("vendor/bin/hw/android.hardware.graphics.allocator@2.0-service"))
+            svc_simple("allocator", "/vendor/bin/hw/android.hardware.graphics.allocator@2.0-service", 0, 0, 400);
+        if (file_ok("vendor/bin/hw/android.hardware.graphics.composer@2.1-service"))
+            svc_simple("composer", "/vendor/bin/hw/android.hardware.graphics.composer@2.1-service", 0, 0, 700);
+        if (file_ok("system/bin/surfaceflinger"))
+            svc_simple("surfaceflinger", "/system/bin/surfaceflinger", 0, 0, 1200);
+        if (file_ok("system/bin/bootanimation"))
+            svc_simple("bootanim", "/system/bin/bootanimation", 1003, 1003, 0);
+    }
+
+    for (int i = 0; i < g_nsvc; i++) {
+        g_svc[i].pid = spawn(&g_svc[i]);
+        if (g_svc[i].delay > 0) usleep((useconds_t)g_svc[i].delay * 1000);
+    }
+    write_status("READY");
 }
 
 static void start_binder(void)
@@ -594,37 +853,6 @@ static void write_status(const char *state)
     rename(tmp, p);
 }
 
-static void start_all(void)
-{
-    char p[PATH_MAX];
-    if (file_ok("system/bin/servicemanager"))
-        svc_add("servicemanager", "/system/bin/servicemanager", NULL, 0, 0);
-    if (g_api >= 26 && file_ok("system/bin/hwservicemanager"))
-        svc_add("hwservicemanager", "/system/bin/hwservicemanager", NULL, 0, 0);
-    if (g_api >= 26 && file_ok("system/bin/vndservicemanager"))
-        svc_add("vndservicemanager", "/system/bin/vndservicemanager", "/dev/vndbinder", 0, 0);
-    if (file_ok("vendor/bin/hw/android.hardware.graphics.allocator@2.0-service"))
-        svc_add("allocator", "/vendor/bin/hw/android.hardware.graphics.allocator@2.0-service", NULL, 0, 0);
-    if (file_ok("vendor/bin/hw/android.hardware.graphics.composer@2.1-service"))
-        svc_add("composer", "/vendor/bin/hw/android.hardware.graphics.composer@2.1-service", NULL, 0, 0);
-    if (file_ok("vendor/bin/hw/android.hardware.configstore@1.0-service"))
-        svc_add("configstore", "/vendor/bin/hw/android.hardware.configstore@1.0-service", NULL, 0, 0);
-    if (file_ok("system/bin/surfaceflinger"))
-        svc_add("surfaceflinger", "/system/bin/surfaceflinger", NULL, 0, 0);
-    if (file_ok("system/bin/bootanimation"))
-        svc_add("bootanim", "/system/bin/bootanimation", NULL, 1003, 1003);
-
-    for (int i = 0; i < g_nsvc; i++) {
-        g_svc[i].pid = spawn(g_svc[i].name, g_svc[i].prog, g_svc[i].arg, g_svc[i].uid, g_svc[i].gid);
-        int delay = 600;
-        if (!strcmp(g_svc[i].name, "surfaceflinger")) delay = 1500;
-        if (!strcmp(g_svc[i].name, "bootanim")) delay = 0;
-        if (delay) usleep((useconds_t)delay * 1000);
-    }
-    snprintf(p, sizeof(p), "READY");
-    write_status(p);
-}
-
 static void cleanup(void)
 {
     for (int i = 0; i < g_nsvc; i++) if (g_svc[i].pid > 0) kill(g_svc[i].pid, SIGTERM);
@@ -663,6 +891,7 @@ int main(int argc, char **argv)
         else { usage(); return 2; }
     }
     if (!img) { usage(); return 2; }
+    snprintf(g_image_dir, sizeof(g_image_dir), "%s", img);
     if (!g_module[0]) snprintf(g_module, sizeof(g_module), "/data/adb/modules/oneui9_bootmenu");
     if (g_w < 1 || g_h < 1) { g_w = 540; g_h = 960; }
 
@@ -678,6 +907,12 @@ int main(int argc, char **argv)
     }
     if (g_api <= 0) g_api = 28;
     mkdir_p(g_work);
+    {
+        char sd[PATH_MAX];
+        snprintf(sd, sizeof(sd), "%s/sock", g_work);
+        mkdir_p(sd);
+    }
+    parse_image_meta();
 
     char base[PATH_MAX];
     snprintf(base, sizeof(base), "%s/../props.base", g_work);
@@ -695,6 +930,14 @@ int main(int argc, char **argv)
         printf("sdk=%s\n", pa_get(g_props, "ro.build.version.sdk", v, sizeof(v)) ? v : "?");
         printf("release=%s\n", pa_get(g_props, "ro.build.version.release", v, sizeof(v)) ? v : "?");
         printf("model=%s\n", pa_get(g_props, "ro.product.model", v, sizeof(v)) ? v : "?");
+        parse_image_services();
+        printf("services=%d\n", g_nsvc);
+        for (int i = 0; i < g_nsvc; i++) {
+            printf("  %s uid=%d gid=%d delay=%d sockets=%d", g_svc[i].name,
+                   g_svc[i].uid, g_svc[i].gid, g_svc[i].delay, g_svc[i].nsock);
+            for (int a = 0; a < g_svc[i].argc; a++) printf(" %s", g_svc[i].argv[a]);
+            putchar('\n');
+        }
         return 0;
     }
 
