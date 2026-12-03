@@ -18,6 +18,11 @@ for dir in "$SRC"/[0-9]*; do
         -Wl,--build-id=none -Wl,-z,norelro \
         -o "$OUT/$tag/libaemu64_$tag.so" "$dir/start.S" "$dir/run64.c"
     aarch64-linux-gnu-strip -s "$OUT/$tag/libaemu64_$tag.so" 2>/dev/null || true
+    rm -rf "$OUT/$tag/hal"
+    if [ -d "$SRC/hal/$tag" ]; then
+        cp -a "$SRC/hal/$tag" "$OUT/$tag/hal"
+        find "$OUT/$tag/hal" -type f -path '*/bin/*' -exec chmod 755 {} +
+    fi
     echo "engine: $OUT/$tag/libaemu64_$tag.so"
 done
 

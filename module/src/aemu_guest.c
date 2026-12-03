@@ -56,6 +56,7 @@ static char g_bootclasspath[8192];
 static char g_exp_k[MAX_EXPORT][64], g_exp_v[MAX_EXPORT][1024];
 static int g_nexp;
 static int g_w = 540, g_h = 960, g_api = 28;
+static int g_system_image;
 static int g_w_set, g_h_set, g_api_set;
 static int g_fb = -1;
 static size_t g_fb_page;
@@ -298,6 +299,67 @@ static int loop_mount(const char *img, int offset, const char *target)
     return rc;
 }
 
+static int copy_tree(const char *src, const char *dst)
+{
+    DIR *d = opendir(src);
+    if (!d) return -1;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        char sp[PATH_MAX], dp[PATH_MAX];
+        snprintf(sp, sizeof(sp), "%s/%s", src, e->d_name);
+        snprintf(dp, sizeof(dp), "%s/%s", dst, e->d_name);
+        struct stat st;
+        if (lstat(sp, &st) < 0) continue;
+        if (S_ISDIR(st.st_mode)) {
+            mkdir_p(dp);
+            copy_tree(sp, dp);
+        } else if (S_ISREG(st.st_mode)) {
+            int in = open(sp, O_RDONLY);
+            if (in < 0) continue;
+            int out = open(dp, O_WRONLY | O_CREAT | O_TRUNC, st.st_mode & 0111 ? 0755 : 0644);
+            if (out >= 0) {
+                char buf[65536];
+                ssize_t n;
+                while ((n = read(in, buf, sizeof(buf))) > 0) {
+                    char *w = buf;
+                    while (n > 0) {
+                        ssize_t k = write(out, w, (size_t)n);
+                        if (k <= 0) break;
+                        w += k;
+                        n -= k;
+                    }
+                    if (n > 0) break;
+                }
+                fchmod(out, st.st_mode & 0111 ? 0755 : 0644);
+                close(out);
+            }
+            close(in);
+        }
+    }
+    closedir(d);
+    return 0;
+}
+
+static void install_hal_assets(void)
+{
+    char dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s", g_engine);
+    char *slash = strrchr(dir, '/');
+    if (!slash) return;
+    *slash = 0;
+    const char *tag = strrchr(dir, '/');
+    tag = tag ? tag + 1 : dir;
+    int num = *tag != 0;
+    for (const char *c = tag; *c; c++) if (*c < '0' || *c > '9') { num = 0; break; }
+    if (!num) return;
+    snprintf(slash, (size_t)(sizeof(dir) - (size_t)(slash - dir)), "/hal");
+    struct stat st;
+    if (stat(dir, &st) < 0 || !S_ISDIR(st.st_mode)) return;
+    logmsg("graphics HALs: %s", dir);
+    copy_tree(dir, g_root);
+}
+
 static int prepare_root(const char *img)
 {
     char meta[PATH_MAX], root[PATH_MAX];
@@ -337,7 +399,20 @@ static int prepare_root(const char *img)
             logmsg("overlay mount on system: %s", strerror(errno));
             return -1;
         }
-        const char *ext[] = { "vendor", "odm", "product", "system_ext" };
+        char vdir[PATH_MAX], vup[PATH_MAX], vwk[PATH_MAX], vopts[PATH_MAX * 3];
+        snprintf(vdir, sizeof(vdir), "%s/vendor", g_root);
+        mkdir_p(vdir);
+        struct stat vs;
+        if (stat("/vendor", &vs) == 0 && S_ISDIR(vs.st_mode)) {
+            snprintf(vup, sizeof(vup), "%s/vendorup", g_work);
+            snprintf(vwk, sizeof(vwk), "%s/vendorwk", g_work);
+            mkdir_p(vup);
+            mkdir_p(vwk);
+            snprintf(vopts, sizeof(vopts), "lowerdir=/vendor,upperdir=%s,workdir=%s", vup, vwk);
+            if (mount("overlay", vdir, "overlay", 0, vopts) < 0)
+                logmsg("vendor overlay: %s", strerror(errno));
+        }
+        const char *ext[] = { "odm", "product", "system_ext" };
         for (unsigned i = 0; i < sizeof(ext) / sizeof(ext[0]); i++) {
             char host[64], guest[PATH_MAX];
             snprintf(host, sizeof(host), "/%s", ext[i]);
@@ -346,6 +421,7 @@ static int prepare_root(const char *img)
             if (stat(host, &es) == 0 && S_ISDIR(es.st_mode) && lstat(guest, &ss) != 0)
                 symlink(host, guest);
         }
+        g_system_image = 1;
     } else if (mount("overlay", g_root, "overlay", 0, opts) < 0) {
         logmsg("overlay mount: %s", strerror(errno));
         return -1;
@@ -740,6 +816,12 @@ static void build_default_services(void)
         svc_arg(s, "/system/bin/vndservicemanager");
         svc_arg(s, "/dev/vndbinder");
     }
+    if (file_ok("vendor/bin/hw/android.hardware.graphics.allocator-service.aemu"))
+        svc_simple("allocator", "/vendor/bin/hw/android.hardware.graphics.allocator-service.aemu", 0, 0, 400);
+    else if (file_ok("vendor/bin/hw/android.hardware.graphics.allocator@2.0-service"))
+        svc_simple("allocator", "/vendor/bin/hw/android.hardware.graphics.allocator@2.0-service", 0, 0, 400);
+    if (file_ok("vendor/bin/hw/android.hardware.graphics.composer@2.1-service"))
+        svc_simple("composer", "/vendor/bin/hw/android.hardware.graphics.composer@2.1-service", 0, 0, 700);
     if (g_api >= 14 && file_ok("system/bin/surfaceflinger"))
         svc_simple("surfaceflinger", "/system/bin/surfaceflinger", 0, 0, 2000);
     if (file_ok("system/bin/healthd"))
@@ -1031,6 +1113,7 @@ int main(int argc, char **argv)
     prepare_props(base[0] ? base : NULL);
     if (!setup_fb()) return 1;
     if (find_engine() < 0) return 1;
+    if (g_system_image) install_hal_assets();
     write_status("PREPARED");
     if (inspect) {
         printf("root=%s\nwork=%s\napi=%d\nsize=%dx%d\nengine=%s\n",
