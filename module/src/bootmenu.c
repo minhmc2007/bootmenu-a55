@@ -2579,7 +2579,6 @@ static void emu_write_request(const char *file, const emu_cfg *cfg)
 }
 
 static pid_t g_emu_pid = -1;
-static int g_emu_vnc = -1;
 
 static void emu_stop(void)
 {
@@ -2598,8 +2597,6 @@ static void emu_stop(void)
         }
     }
     g_emu_pid = -1;
-    if (g_emu_vnc >= 0) close(g_emu_vnc);
-    g_emu_vnc = -1;
     bm_log("emulator: stopped");
 }
 
@@ -2641,266 +2638,6 @@ static int emu_start(const char *file, const emu_cfg *cfg)
     g_emu_pid = pid;
     bm_log("emulator: started pid %d for %s", (int)pid, file);
     return 1;
-}
-
-static int read_full(int fd, void *buf, size_t n)
-{
-    char *p = buf;
-    while (n > 0) {
-        ssize_t r = recv(fd, p, n, 0);
-        if (r < 0 && errno == EINTR) continue;
-        if (r <= 0) return 0;
-        p += r;
-        n -= (size_t)r;
-    }
-    return 1;
-}
-
-typedef struct {
-    int fd, w, h;
-    uint32_t *px;
-    int connected;
-} rfb;
-
-static int rfb_request(rfb *r, int incremental);
-
-static int rfb_connect(rfb *r)
-{
-    struct sockaddr_in a;
-    char ver[13];
-    unsigned char pad[3];
-    unsigned char pf[16];
-    unsigned char init[1] = { 1 };
-    unsigned char enc[10];
-    int32_t result;
-    uint32_t name_len;
-    char name[256];
-
-    int stage = 0;
-    memset(r, 0, sizeof(*r));
-    r->fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (r->fd < 0) return 0;
-
-    memset(&a, 0, sizeof(a));
-    a.sin_family = AF_INET;
-    a.sin_port = htons(5900);
-    inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
-
-    if (connect(r->fd, (struct sockaddr *)&a, sizeof(a)) < 0) {
-        close(r->fd);
-        r->fd = -1;
-        return 0;
-    }
-
-    stage = 1;
-    if (!read_full(r->fd, ver, 12)) goto fail;
-    ver[12] = 0;
-    const char *server = "RFB 003.008\n";
-    if (send(r->fd, server, 12, 0) != 12) goto fail;
-    stage = 2;
-    unsigned char nt;
-    if (!read_full(r->fd, &nt, 1)) goto fail;
-    stage = 3;
-    if (nt == 0) goto fail;
-    unsigned char *types = malloc(nt);
-    if (!types) goto fail;
-    if (!read_full(r->fd, types, nt)) { free(types); goto fail; }
-    int has_none = 0;
-    for (int i = 0; i < nt; i++) if (types[i] == 1) has_none = 1;
-    free(types);
-    if (!has_none) goto fail;
-    unsigned char choose = 1;
-    stage = 4;
-    if (send(r->fd, &choose, 1, 0) != 1) goto fail;
-    stage = 5;
-    if (!read_full(r->fd, &result, 4)) goto fail;
-    if (result != 0) goto fail;
-    stage = 6;
-    if (send(r->fd, init, 1, 0) != 1) goto fail;
-
-    unsigned char sh[24];
-    stage = 7;
-    if (!read_full(r->fd, sh, 24)) goto fail;
-    stage = 8;
-    r->w = (sh[0] << 8) | sh[1];
-    r->h = (sh[2] << 8) | sh[3];
-    name_len = ((uint32_t)sh[20] << 24) | ((uint32_t)sh[21] << 16) |
-               ((uint32_t)sh[22] << 8) | sh[23];
-    if (name_len > sizeof(name) - 1) name_len = sizeof(name) - 1;
-    if (name_len && !read_full(r->fd, name, name_len)) goto fail;
-    stage = 9;
-
-    memset(pf, 0, sizeof(pf));
-    pf[0] = 32; pf[1] = 24; pf[2] = 0; pf[3] = 0;
-    pf[4] = 255; pf[5] = 255; pf[6] = 255;
-    pf[7] = 0; pf[8] = 8; pf[9] = 16;
-    unsigned char setpf[20];
-    setpf[0] = 0; setpf[1] = 0; setpf[2] = 0; setpf[3] = 0;
-    memcpy(setpf + 4, pf, 16);
-    if (send(r->fd, setpf, 20, 0) != 20) goto fail;
-
-    uint32_t e0 = 0, e1 = (uint32_t)-223;
-    enc[0] = 2; enc[1] = 0; enc[2] = 0; enc[3] = 2;
-    enc[4] = (unsigned char)(e0 >> 24); enc[5] = (unsigned char)(e0 >> 16);
-    enc[6] = (unsigned char)(e0 >> 8); enc[7] = (unsigned char)e0;
-    enc[8] = (unsigned char)(e1 >> 24); enc[9] = (unsigned char)(e1 >> 16);
-    if (send(r->fd, enc, 10, 0) != 10) goto fail;
-    (void)pad;
-    r->px = calloc((size_t)r->w * r->h, 4);
-    if (!r->px) goto fail;
-    r->connected = 1;
-    if (!rfb_request(r, 0)) goto fail;
-    bm_log("vnc: connected %dx%d", r->w, r->h);
-    return 1;
-
-fail:
-    bm_log("vnc: handshake failed at stage %d (%s)", stage, strerror(errno));
-    if (r->fd >= 0) close(r->fd);
-    r->fd = -1;
-    return 0;
-}
-
-static void rfb_close(rfb *r)
-{
-    if (r->fd >= 0) close(r->fd);
-    free(r->px);
-    r->px = NULL;
-    r->fd = -1;
-    r->connected = 0;
-}
-
-static int rfb_request(rfb *r, int incremental)
-{
-    unsigned char m[10];
-
-    if (!r->connected || r->fd < 0 || r->w <= 0 || r->h <= 0) return 0;
-    m[0] = 3;
-    m[1] = (unsigned char)(incremental ? 1 : 0);
-    m[2] = 0; m[3] = 0;
-    m[4] = 0; m[5] = 0;
-    m[6] = (unsigned char)(r->w >> 8); m[7] = (unsigned char)r->w;
-    m[8] = (unsigned char)(r->h >> 8); m[9] = (unsigned char)r->h;
-    return send(r->fd, m, 10, 0) == 10;
-}
-
-static int rfb_update(rfb *r)
-{
-    unsigned char type;
-    if (!read_full(r->fd, &type, 1)) return 0;
-
-    if (type == 0) {
-        unsigned char head[3];
-        if (!read_full(r->fd, head, 3)) return 0;
-        int nr = (head[1] << 8) | head[2];
-        for (int i = 0; i < nr; i++) {
-            unsigned char rh[12];
-            if (!read_full(r->fd, rh, 12)) return 0;
-            int x = (rh[0] << 8) | rh[1];
-            int y = (rh[2] << 8) | rh[3];
-            int w = (rh[4] << 8) | rh[5];
-            int h = (rh[6] << 8) | rh[7];
-            int32_t enc = ((int32_t)(unsigned char)rh[8] << 24) |
-                          ((int32_t)(unsigned char)rh[9] << 16) |
-                          ((int32_t)(unsigned char)rh[10] << 8) |
-                          (int32_t)(unsigned char)rh[11];
-            if (enc == 0) {
-                if (x < 0 || y < 0 || w <= 0 || h <= 0) continue;
-                if (x + w > r->w) w = r->w - x;
-                if (y + h > r->h) h = r->h - y;
-                if (w <= 0 || h <= 0) continue;
-                size_t stride = (size_t)w * 4;
-                unsigned char *line = malloc(stride);
-                if (!line) return 0;
-                for (int row = 0; row < h; row++) {
-                    if (!read_full(r->fd, line, stride)) { free(line); return 0; }
-                    uint32_t *dst = r->px + (size_t)(y + row) * r->w + x;
-                    for (int col = 0; col < w; col++) {
-                        dst[col] = (uint32_t)line[col * 4] |
-                                   ((uint32_t)line[col * 4 + 1] << 8) |
-                                   ((uint32_t)line[col * 4 + 2] << 16);
-                    }
-                }
-                free(line);
-            } else if (enc == -223) {
-                unsigned char dh[4];
-                if (!read_full(r->fd, dh, 4)) return 0;
-                int nw = (dh[0] << 8) | dh[1];
-                int nh = (dh[2] << 8) | dh[3];
-                uint32_t *np = realloc(r->px, (size_t)nw * nh * 4);
-                if (!np) return 0;
-                r->px = np;
-                r->w = nw;
-                r->h = nh;
-                memset(r->px, 0, (size_t)nw * nh * 4);
-            } else {
-                return 0;
-            }
-        }
-    } else if (type == 1) {
-        unsigned char h[5];
-        if (!read_full(r->fd, h, 5)) return 0;
-        int n = (h[3] << 8) | h[4];
-        unsigned char rgb[6];
-        for (int i = 0; i < n; i++)
-            if (!read_full(r->fd, rgb, 6)) return 0;
-    } else if (type == 2) {
-        /* bell */
-    } else if (type == 3) {
-        unsigned char h[7];
-        if (!read_full(r->fd, h, 7)) return 0;
-        uint32_t len = ((uint32_t)h[3] << 24) | ((uint32_t)h[4] << 16) |
-                       ((uint32_t)h[5] << 8) | h[6];
-        unsigned char tmp[256];
-        while (len) {
-            size_t n = len > sizeof(tmp) ? sizeof(tmp) : len;
-            if (!read_full(r->fd, tmp, n)) return 0;
-            len -= (uint32_t)n;
-        }
-    } else {
-        return 0;
-    }
-    return 1;
-}
-
-static void rfb_pointer(rfb *r, int x, int y, int mask)
-{
-    if (r->fd < 0) return;
-    unsigned char m[6];
-    if (x < 0) x = 0;
-    if (y < 0) y = 0;
-    if (x >= r->w) x = r->w - 1;
-    if (y >= r->h) y = r->h - 1;
-    m[0] = 5; m[1] = (unsigned char)mask;
-    m[2] = (unsigned char)(x >> 8); m[3] = (unsigned char)x;
-    m[4] = (unsigned char)(y >> 8); m[5] = (unsigned char)y;
-    send(r->fd, m, 6, 0);
-}
-
-static void rfb_draw(canvas *c, const rfb *r)
-{
-    int dw, dh, dx, dy;
-    if (!r->px || r->w <= 0 || r->h <= 0) return;
-    cnv_fill(c, 0x000000);
-
-    if ((long long)c->w * r->h <= (long long)c->h * r->w) {
-        dw = c->w;
-        dh = (int)((long long)r->h * dw / r->w);
-    } else {
-        dh = c->h;
-        dw = (int)((long long)r->w * dh / r->h);
-    }
-    dx = (c->w - dw) / 2;
-    dy = (c->h - dh) / 2;
-
-    for (int y = 0; y < dh; y++) {
-        int sy = (int)((long long)y * r->h / dh);
-        uint32_t *src = r->px + (size_t)sy * r->w;
-        uint32_t *dst = c->px + (size_t)(dy + y) * c->w + dx;
-        for (int x = 0; x < dw; x++) {
-            int sx = (int)((long long)x * r->w / dw);
-            dst[x] = src[sx] & 0x00ffffff;
-        }
-    }
 }
 
 static int touch_state(int *x, int *y, int *down)
@@ -4125,8 +3862,7 @@ static void usage(void)
         "  --vibe PATH     vibrator node (default /sys/class/timed_output/vibrator/enable)\n"
         "  --soft          soft/userspace reboot: force fbdev to become scanout\n"
         "  --test WxH FILE render one screen to a PPM file and exit (host debugging)\n"
-        "  --screen NAME   test screen: menu, help, fm-*, emu-*\n"
-        "  --vnc-test FILE connect to 127.0.0.1:5900 and write one frame as PPM\n",
+        "  --screen NAME   test screen: menu, help, fm-*, emu-*\n",
         DEF_TIMEOUT, DEF_ALPINE);
 }
 
@@ -4138,7 +3874,6 @@ int main(int argc, char **argv)
     int have_test = 0;
     int test_w = 1080, test_h = 2340;
     char test_path[256] = "";
-    char vnc_test_path[256] = "";
     char guest_fb_path[256] = "", guest_out_path[256] = "";
     int guest_fb_w = 540, guest_fb_h = 960;
     const char *screen = "menu";
@@ -4155,9 +3890,6 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--vibe") && i + 1 < argc) g_vibepath = argv[++i];
         else if (!strcmp(argv[i], "--soft")) g_soft = 1;
         else if (!strcmp(argv[i], "--screen") && i + 1 < argc) screen = argv[++i];
-        else if (!strcmp(argv[i], "--vnc-test") && i + 1 < argc) {
-            snprintf(vnc_test_path, sizeof(vnc_test_path), "%s", argv[++i]);
-        }
         else if (!strcmp(argv[i], "--guest-test") && i + 3 < argc) {
             if (sscanf(argv[++i], "%dx%d", &guest_fb_w, &guest_fb_h) != 2) { usage(); return EXIT_FATAL; }
             snprintf(guest_fb_path, sizeof(guest_fb_path), "%s", argv[++i]);
@@ -4213,31 +3945,6 @@ int main(int argc, char **argv)
         disp_commit(&c);
         free(c.px);
         guest_fb_close(&g);
-        return 0;
-    }
-
-    if (vnc_test_path[0]) {
-        rfb r;
-        if (!rfb_connect(&r)) {
-            fprintf(stderr, "vnc-test: connect failed\n");
-            return 4;
-        }
-        if (!rfb_update(&r)) {
-            fprintf(stderr, "vnc-test: update failed\n");
-            rfb_close(&r);
-            return 5;
-        }
-        g_disp.type = 3;
-        g_disp.w = 1080;
-        g_disp.h = 2340;
-        snprintf(g_disp.test_path, sizeof(g_disp.test_path), "%s", vnc_test_path);
-        canvas c = { g_disp.w, g_disp.h, NULL };
-        c.px = calloc((size_t)c.w * c.h, 4);
-        if (!c.px) return EXIT_FATAL;
-        rfb_draw(&c, &r);
-        disp_commit(&c);
-        free(c.px);
-        rfb_close(&r);
         return 0;
     }
 

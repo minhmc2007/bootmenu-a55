@@ -11,8 +11,8 @@ sh "$ROOT/build/build_binaries.sh"
 
 cd "$MODULE"
 # KernelSU/Magisk expect these modes inside the zip.
-chmod 755 post-fs-data.sh emulated-soft-reboot.sh service.sh boot-completed.sh action.sh uninstall.sh customize.sh emulator.sh
-chmod 755 bin/bootmenu bin/aemu_guest bin qemu/qemu-system-aarch64 qemu
+chmod 755 post-fs-data.sh emulated-soft-reboot.sh service.sh boot-completed.sh action.sh uninstall.sh customize.sh
+chmod 755 bin/bootmenu bin/aemu_guest bin
 chmod 755 engine engine/* 2>/dev/null || true
 chmod 755 engine/*/*.so engine/*.so
 chmod 644 module.prop config README.md LICENSE system/etc/bootmenu/README.txt src/bootmenu.c src/font.h alpine/*.tar.gz
@@ -42,7 +42,6 @@ file bin/aemu_guest | grep -q "ARM aarch64" && echo "OK: aemu_guest built"
 test -f engine/libbinderd64.so && ls engine/*/libaemu64_*.so >/dev/null && echo "OK: native engine built"
 test -f LICENSE && echo "OK: GPL-3.0 license included"
 test -f alpine/*.tar.gz && tar -tzf alpine/*.tar.gz | grep -qx './bin/sh' && echo "OK: alpine minirootfs payload"
-file qemu/qemu-system-aarch64 | grep -q "ARM aarch64" && echo "OK: bundled aarch64 qemu"
 grep -q "id=oneui9_bootmenu" module.prop && echo "OK: module id"
 grep -rEq "TODO|FIXME|XXX" module.prop config *.sh src 2>/dev/null && echo "FAIL: leftovers found" || echo "OK: no leftover placeholders"
 

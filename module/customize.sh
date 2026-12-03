@@ -33,9 +33,9 @@ fi
 
 # Use chmod: not every manager provides set_perm.
 chmod 755 "$MODPATH" 2>/dev/null
-chmod 755 "$MODPATH/bin" "$MODPATH/bin/bootmenu" "$MODPATH/src" "$MODPATH/alpine" \
-    "$MODPATH/qemu" "$MODPATH/qemu/qemu-system-aarch64" 2>/dev/null
-for F in post-fs-data.sh emulated-soft-reboot.sh service.sh boot-completed.sh action.sh uninstall.sh emulator.sh; do
+chmod 755 "$MODPATH/bin" "$MODPATH/bin/bootmenu" "$MODPATH/bin/aemu_guest" "$MODPATH/src" "$MODPATH/alpine" \
+    "$MODPATH/engine" 2>/dev/null
+for F in post-fs-data.sh emulated-soft-reboot.sh service.sh boot-completed.sh action.sh uninstall.sh; do
     chmod 755 "$MODPATH/$F" 2>/dev/null
 done
 chmod 644 "$MODPATH/module.prop" "$MODPATH/config" "$MODPATH/README.md" 2>/dev/null
