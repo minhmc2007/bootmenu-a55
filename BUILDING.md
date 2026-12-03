@@ -30,6 +30,15 @@ DejaVuSansMono. To regenerate it (needs Pillow):
 python3 build/gen_font.py
 ```
 
+## Fetch the emulator engine
+
+The File Manager entry boots images with a static aarch64 QEMU. Fetch the
+pinned build once; it lands in `module/qemu/` and is included in the zip.
+
+```bash
+sh build/fetch_qemu.sh
+```
+
 ## Assemble the flashable zip
 
 ```bash
@@ -56,9 +65,11 @@ module/                  module root (flashable zip root)
   action.sh              Action button in the manager app
   uninstall.sh           cleanup
   config                 TIMEOUT / texts / failsafe switch
-  src/bootmenu.c         C program (DRM/fbdev render, menu, Alpine console)
+  src/bootmenu.c         C program (DRM/fbdev render, menu, console, files)
   src/font.h             generated 1bpp bitmap font (see gen_font.py)
   bin/bootmenu           compiled static aarch64 binary
+  emulator.sh            QEMU backend for the File Manager entry
+  qemu/                  static aarch64 qemu-system-aarch64
   alpine/*.tar.gz        bundled Alpine minirootfs, extracted by customize.sh
   system/etc/bootmenu/   magic-mount overlay (marker only)
 build/                   build and test scripts

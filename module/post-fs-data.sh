@@ -204,6 +204,7 @@ else
         --timeout "$MENU_TIMEOUT" \
         $SOFTARG \
         --title "$TITLE_TEXT" \
+        --mod-dir "$MODDIR" \
         --log "$RUNLOG"
     RC=$?
     if [ -n "$WD_PID" ]; then

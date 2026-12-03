@@ -27,6 +27,9 @@
 #include <sys/stat.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
 
 #include "font.h"
 
@@ -290,6 +293,13 @@ static void cnv_text(canvas *c, int x, int y, int scale, uint32_t rgb, const cha
 static void cnv_text_center(canvas *c, int y, int scale, uint32_t rgb, const char *s)
 {
     cnv_text(c, (c->w - text_w(scale, s)) / 2, y, scale, rgb, s);
+}
+
+static void cnv_text_fit_center(canvas *c, int y, int scale, uint32_t rgb, const char *s)
+{
+    int max = c->w * 84 / 100;
+    while (scale > 1 && text_w(scale, s) > max) scale--;
+    cnv_text_center(c, y, scale, rgb, s);
 }
 
 static const char *g_title = DEF_TITLE;
@@ -1134,7 +1144,7 @@ static int ui_scale(int w)
     return s;
 }
 
-static const char *g_items[] = { "Android", "Alpine Linux" };
+static const char *g_items[] = { "Android", "Alpine Linux", "File Manager" };
 #define N_ITEMS ((int)(sizeof(g_items) / sizeof(g_items[0])))
 #define MENU_HELP N_ITEMS
 #define N_BUTTONS (N_ITEMS + 1)
@@ -1603,6 +1613,9 @@ static const osk_row osk_rows[] = {
 
 static int g_kb_open = 1;
 static int g_kb_shift, g_kb_ctrl, g_kb_alt;
+static char *g_kb_buf;
+static size_t g_kb_len, g_kb_cap;
+static int g_kb_done, g_kb_cancel;
 
 static void kb_geometry(canvas *c, int *top, int *margin, int *gap, int *rh)
 {
@@ -1720,6 +1733,42 @@ static void kb_send_bytes(int fd, const char *s, size_t n)
 static void kb_activate(int fd, int row, int col)
 {
     const osk_key *k = &osk_rows[row].keys[col];
+
+    if (g_kb_buf && k->kind == K_CHAR) {
+        const char *s = (g_kb_shift && k->shifted) ? k->shifted : k->base;
+        if (g_kb_len + 1 < g_kb_cap) {
+            g_kb_buf[g_kb_len++] = s[0];
+            g_kb_buf[g_kb_len] = 0;
+        }
+        g_kb_shift = 0;
+        return;
+    }
+    if (g_kb_buf && k->kind == K_DEL) {
+        if (g_kb_len > 0) g_kb_buf[--g_kb_len] = 0;
+        return;
+    }
+    if (g_kb_buf && k->kind == K_SPACE) {
+        if (g_kb_len + 1 < g_kb_cap) {
+            g_kb_buf[g_kb_len++] = ' ';
+            g_kb_buf[g_kb_len] = 0;
+        }
+        return;
+    }
+    if (g_kb_buf && k->kind == K_ENTER) {
+        g_kb_done = 1;
+        return;
+    }
+    if (g_kb_buf && k->kind == K_ESC) {
+        g_kb_done = 1;
+        g_kb_cancel = 1;
+        return;
+    }
+    if (g_kb_buf && k->kind == K_SHIFT) {
+        g_kb_shift = !g_kb_shift;
+        return;
+    }
+    if (fd < 0) return;
+
     switch (k->kind) {
     case K_SHIFT: g_kb_shift = !g_kb_shift; return;
     case K_CTRL:  g_kb_ctrl = !g_kb_ctrl;   return;
@@ -1803,6 +1852,1649 @@ static void render_keyboard(canvas *c)
                      y + (h - BM_FONT_H * sc) / 2, sc, fg, k->label);
         }
     }
+}
+
+/* ---- file manager and emulator front end ---- */
+
+static const char *g_fm_root = "/sdcard";
+static const char *g_data_dir = "/data/local/bootmenu";
+static const char *g_mod_dir = "/data/adb/modules/oneui9_bootmenu";
+
+#define FM_ROOT_MAX 4096
+#define EMU_MAX_IMG 32
+
+enum { FM_HELP, FM_LIST, FM_GENERAL, FM_ACTION, FM_CONFIRM,
+       FM_RENAME, FM_EMU, FM_SAVE, FM_WIPE, FM_DELETE };
+enum { SORT_TIME, SORT_NAME, SORT_SIZE, SORT_N };
+
+typedef struct {
+    char name[256];
+    int dir;
+    long long size;
+    long long mtime;
+} fm_entry;
+
+typedef struct {
+    int nav3;
+    int audio;
+    int touch;
+    int w, h;
+} emu_cfg;
+
+typedef struct {
+    char name[256];
+    emu_cfg cfg;
+} emu_prof;
+
+typedef struct {
+    emu_cfg def;
+    emu_prof p[EMU_MAX_IMG];
+    int n;
+} emu_store;
+
+typedef struct {
+    int state;
+    int sel, top;
+    char cwd[FM_ROOT_MAX];
+    fm_entry *e;
+    int n, cap;
+    char file[FM_ROOT_MAX];
+    int is_dir;
+    char edit[256];
+    int edit_len;
+    int action_sel;
+    int confirm_sel;
+    int gen_sel;
+    int settings_sel;
+    int save_sel;
+    int wipe_sel;
+    int cfg_img;
+    emu_cfg cfg;
+    emu_store store;
+    int dirty;
+    int done;
+    int standalone;
+    int from_image;
+} fm_state;
+
+static const int emu_res[][2] = {
+    { 1080, 2160 }, { 1080, 2340 }, { 720, 1440 },
+    { 540, 1080 }, { 1440, 2880 },
+};
+#define EMU_NRES ((int)(sizeof(emu_res) / sizeof(emu_res[0])))
+
+static pid_t g_emu_pid;
+static void emu_settings_screen(canvas *c, fm_state *s);
+
+static emu_cfg emu_cfg_default(void)
+{
+    emu_cfg c;
+    memset(&c, 0, sizeof(c));
+    c.nav3 = 1;
+    c.audio = 1;
+    c.touch = 1;
+    c.w = 1080;
+    c.h = 2160;
+    return c;
+}
+
+static void emu_cfg_parse(emu_cfg *c, const char *key, const char *val)
+{
+    if (!strcmp(key, "nav3")) c->nav3 = atoi(val) != 0;
+    else if (!strcmp(key, "audio")) c->audio = atoi(val) != 0;
+    else if (!strcmp(key, "touch")) c->touch = atoi(val) != 0;
+    else if (!strcmp(key, "res")) sscanf(val, "%dx%d", &c->w, &c->h);
+}
+
+static int emu_store_load(emu_store *s)
+{
+    char path[PATH_MAX], line[512];
+    FILE *f;
+
+    s->def = emu_cfg_default();
+    s->n = 0;
+    snprintf(path, sizeof(path), "%s/emulator.conf", g_data_dir);
+    f = fopen(path, "r");
+    if (!f) return 0;
+
+    emu_cfg *cur = &s->def;
+    while (fgets(line, sizeof(line), f)) {
+        char *p = line, *eq;
+        while (*p == ' ' || *p == '\t') p++;
+        if (*p == '[') {
+            char *end = strchr(p, ']');
+            if (!end) continue;
+            *end = 0;
+            if (!strcmp(p + 1, "default")) {
+                cur = &s->def;
+            } else if (!strncmp(p + 1, "image:", 6) && s->n < EMU_MAX_IMG) {
+                snprintf(s->p[s->n].name, sizeof(s->p[s->n].name), "%s", p + 7);
+                s->p[s->n].cfg = emu_cfg_default();
+                cur = &s->p[s->n].cfg;
+                s->n++;
+            } else {
+                cur = NULL;
+            }
+            continue;
+        }
+        if (!cur || *p == '#' || *p == 0) continue;
+        eq = strchr(p, '=');
+        if (!eq) continue;
+        *eq = 0;
+        char *v = eq + 1;
+        char *nl = strpbrk(v, "\r\n");
+        if (nl) *nl = 0;
+        emu_cfg_parse(cur, p, v);
+    }
+    fclose(f);
+    return 1;
+}
+
+static void emu_cfg_write(FILE *f, const char *section, const emu_cfg *c)
+{
+    fprintf(f, "[%s]\nnav3=%d\naudio=%d\ntouch=%d\nres=%dx%d\n",
+            section, c->nav3, c->audio, c->touch, c->w, c->h);
+}
+
+static int emu_store_save(const emu_store *s)
+{
+    char path[PATH_MAX], tmp[PATH_MAX];
+    FILE *f;
+
+    mkdir(g_data_dir, 0755);
+    snprintf(path, sizeof(path), "%s/emulator.conf", g_data_dir);
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    f = fopen(tmp, "w");
+    if (!f) return 0;
+    emu_cfg_write(f, "default", &s->def);
+    for (int i = 0; i < s->n; i++) {
+        char sec[300];
+        snprintf(sec, sizeof(sec), "image:%s", s->p[i].name);
+        emu_cfg_write(f, sec, &s->p[i].cfg);
+    }
+    fclose(f);
+    if (rename(tmp, path) < 0) {
+        unlink(tmp);
+        return 0;
+    }
+    return 1;
+}
+
+static int emu_prof_index(const emu_store *s, const char *name)
+{
+    for (int i = 0; i < s->n; i++)
+        if (!strcmp(s->p[i].name, name)) return i;
+    return -1;
+}
+
+static void emu_cfg_for(const emu_store *s, const char *name, emu_cfg *out, int *is_img)
+{
+    int i = emu_prof_index(s, name);
+    if (i >= 0) {
+        *out = s->p[i].cfg;
+        *is_img = 1;
+    } else {
+        *out = s->def;
+        *is_img = 0;
+    }
+}
+
+static void emu_cfg_store(emu_store *s, const char *name, const emu_cfg *c)
+{
+    int i = emu_prof_index(s, name);
+    if (i < 0) {
+        if (s->n >= EMU_MAX_IMG) return;
+        i = s->n++;
+        snprintf(s->p[i].name, sizeof(s->p[i].name), "%s", name);
+    }
+    s->p[i].cfg = *c;
+}
+
+static int has_img_ext(const char *name)
+{
+    size_t n = strlen(name);
+    return n > 4 && !strcasecmp(name + n - 4, ".img");
+}
+
+static const char *sort_name(int mode)
+{
+    switch (mode) {
+    case SORT_NAME: return "NAME A-Z";
+    case SORT_SIZE: return "SIZE BIG -> SMALL";
+    default: return "NEWEST FIRST";
+    }
+}
+
+static int g_fm_sort = SORT_TIME;
+
+static void fm_sort_file(void)
+{
+    char path[PATH_MAX];
+    FILE *f;
+    int mode = SORT_TIME;
+
+    snprintf(path, sizeof(path), "%s/files.conf", g_data_dir);
+    f = fopen(path, "r");
+    if (f) {
+        char line[64];
+        if (fgets(line, sizeof(line), f) && !strncmp(line, "SORT=", 5))
+            mode = atoi(line + 5);
+        fclose(f);
+    }
+    if (mode < 0 || mode >= SORT_N) mode = SORT_TIME;
+    g_fm_sort = mode;
+}
+
+static void fm_sort_save(void)
+{
+    char path[PATH_MAX];
+    FILE *f;
+
+    mkdir(g_data_dir, 0755);
+    snprintf(path, sizeof(path), "%s/files.conf", g_data_dir);
+    f = fopen(path, "w");
+    if (!f) return;
+    fprintf(f, "SORT=%d\n", g_fm_sort);
+    fclose(f);
+}
+
+static int fm_cmp(const void *a, const void *b)
+{
+    const fm_entry *x = a, *y = b;
+
+    if (x->dir != y->dir) return y->dir - x->dir;
+    if (g_fm_sort == SORT_NAME) return strcasecmp(x->name, y->name);
+    if (g_fm_sort == SORT_SIZE) {
+        if (x->size < y->size) return 1;
+        if (x->size > y->size) return -1;
+        return strcasecmp(x->name, y->name);
+    }
+    if (x->mtime < y->mtime) return 1;
+    if (x->mtime > y->mtime) return -1;
+    return strcasecmp(x->name, y->name);
+}
+
+static void fm_free(fm_state *s)
+{
+    free(s->e);
+    s->e = NULL;
+    s->n = s->cap = 0;
+}
+
+static int fm_add(fm_state *s, const fm_entry *e)
+{
+    if (s->n == s->cap) {
+        int cap = s->cap ? s->cap * 2 : 64;
+        fm_entry *p = realloc(s->e, (size_t)cap * sizeof(*p));
+        if (!p) return 0;
+        s->e = p;
+        s->cap = cap;
+    }
+    s->e[s->n++] = *e;
+    return 1;
+}
+
+static void fm_load(fm_state *s, const char *path)
+{
+    DIR *d;
+    struct dirent *de;
+
+    fm_free(s);
+    d = opendir(path);
+    if (!d) {
+        snprintf(g_notice_buf, sizeof(g_notice_buf), "cannot open %s", path);
+        g_notice = g_notice_buf;
+        return;
+    }
+    snprintf(s->cwd, sizeof(s->cwd), "%s", path);
+    while ((de = readdir(d))) {
+        struct stat st;
+        fm_entry e;
+        char full[PATH_MAX];
+
+        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+        snprintf(full, sizeof(full), "%s/%s", path, de->d_name);
+        if (lstat(full, &st) < 0) continue;
+        memset(&e, 0, sizeof(e));
+        snprintf(e.name, sizeof(e.name), "%s", de->d_name);
+        e.dir = S_ISDIR(st.st_mode);
+        e.size = (long long)st.st_size;
+        e.mtime = (long long)st.st_mtime;
+        if (!fm_add(s, &e)) break;
+    }
+    closedir(d);
+    if (s->n > 1)
+        qsort(s->e, (size_t)s->n, sizeof(s->e[0]), fm_cmp);
+    if (s->sel < 0) s->sel = 0;
+    if (s->sel > s->n + 1) s->sel = s->n + 1;
+    s->top = 0;
+}
+
+static void fm_size(char *out, size_t n, long long size)
+{
+    if (size < 1024) snprintf(out, n, "%lldB", size);
+    else if (size < 1024 * 1024) snprintf(out, n, "%lldK", size / 1024);
+    else if (size < 1024LL * 1024 * 1024) snprintf(out, n, "%lldM", size / (1024 * 1024));
+    else snprintf(out, n, "%lldG", size / (1024LL * 1024 * 1024));
+}
+
+static void fm_geom(canvas *c, int *x, int *w, int *y, int *row_h, int *rows)
+{
+    menu_frame f;
+    int s = ui_scale(c->w);
+    int gh = BM_FONT_H * s;
+
+    menu_frame_geom(c, &f);
+    *x = f.x + 3 * BM_FONT_ADVANCE * s;
+    *w = f.w - 6 * BM_FONT_ADVANCE * s;
+    *row_h = BM_FONT_H * (s + 1) + BM_FONT_H * (s + 1) / 2;
+    *y = f.body_y + 2 * gh;
+    *rows = (f.bottom - 2 * gh - *y) / *row_h;
+    if (*rows < 3) *rows = 3;
+}
+
+static int fm_row_at(canvas *c, int px, int py)
+{
+    int x, w, y, rh, rows;
+    fm_geom(c, &x, &w, &y, &rh, &rows);
+    (void)rows;
+    if (px < x || px >= x + w) return -1;
+    if (py < y) return -1;
+    return (py - y) / rh;
+}
+
+static void fm_draw_rows(canvas *c, fm_state *s, int nrows, const char **label, const char **value)
+{
+    int x, w, y, rh, rows;
+    int sc = ui_scale(c->w);
+    int ty;
+    char buf[512];
+
+    fm_geom(c, &x, &w, &y, &rh, &rows);
+
+    if (s->sel < s->top) s->top = s->sel;
+    if (s->sel >= s->top + rows) s->top = s->sel - rows + 1;
+    if (s->top < 0) s->top = 0;
+
+    for (int r = 0; r < rows; r++) {
+        int i = s->top + r;
+        if (i >= nrows) break;
+        ty = y + r * rh;
+        int idx = r;
+        (void)idx;
+        if (i == s->sel)
+            cnv_rect(c, x - BM_FONT_ADVANCE * sc, ty, w + 2 * BM_FONT_ADVANCE * sc,
+                     rh - sc * 4, DOS_SEL_BG);
+        uint32_t col = i == s->sel ? DOS_SEL_FG : DOS_FG;
+        const char *v = value ? value[i] : NULL;
+        snprintf(buf, sizeof(buf), "%s%s", i == s->sel ? ">" : " ", label[i]);
+        int maxw = w - (v ? text_w(sc, v) + 2 * BM_FONT_ADVANCE * sc : 0);
+        char show[256];
+        size_t k = 0;
+        for (size_t j = 0; buf[j] && k + 1 < sizeof(show); j++) {
+            show[k++] = (char)toupper((unsigned char)buf[j]);
+        }
+        show[k] = 0;
+        while (k > 1 && text_w(sc, show) > maxw) show[--k] = 0;
+        cnv_text(c, x, ty + (rh - sc * 4 - BM_FONT_H * sc) / 2, sc, col, show);
+        if (v)
+            cnv_text(c, x + w - text_w(sc, v), ty + (rh - sc * 4 - BM_FONT_H * sc) / 2,
+                     sc, i == s->sel ? DOS_SEL_FG : DOS_DIM, v);
+    }
+}
+
+static void fm_render_list(canvas *c, fm_state *s)
+{
+    menu_frame f;
+    int scl = ui_scale(c->w);
+    int x, w, y, rh, rows;
+    char title[300], buf[512];
+    int total = 2 + s->n;
+    const char **label = calloc((size_t)total + 1, sizeof(char *));
+    const char **value = calloc((size_t)total + 1, sizeof(char *));
+    char (*store)[300] = calloc((size_t)total + 1, sizeof(*store));
+
+    if (!label || !value || !store) {
+        free(label); free(value); free(store);
+        return;
+    }
+    menu_frame_geom(c, &f);
+    snprintf(title, sizeof(title), "FILE MANAGER");
+    draw_menu_frame(c, &f, title);
+
+    int gh = BM_FONT_H * scl;
+    snprintf(buf, sizeof(buf), "PATH: %.60s", s->cwd);
+    char up[512];
+    upcase(up, sizeof(up), buf);
+    cnv_text(c, f.x + 3 * BM_FONT_ADVANCE * scl, f.body_y + gh / 2, scl, DOS_DIM, up);
+
+    snprintf(store[0], 300, "[..]");
+    snprintf(store[1], 300, "[GENERAL]");
+    for (int i = 0; i < s->n; i++) {
+        if (s->e[i].dir)
+            snprintf(store[2 + i], 300, "[%s]", s->e[i].name);
+        else
+            snprintf(store[2 + i], 300, " %s", s->e[i].name);
+    }
+    for (int i = 0; i < total; i++) label[i] = store[i];
+
+    char (*sizes)[32] = calloc((size_t)total + 1, sizeof(*sizes));
+    if (sizes) {
+        for (int i = 0; i < s->n; i++)
+            if (!s->e[i].dir) fm_size(sizes[2 + i], sizeof(sizes[0]), s->e[i].size);
+        for (int i = 0; i < total; i++) value[i] = sizes[i][0] ? sizes[i] : NULL;
+    }
+
+    fm_draw_rows(c, s, total, label, value);
+
+    fm_geom(c, &x, &w, &y, &rh, &rows);
+    (void)rows;
+    snprintf(buf, sizeof(buf), "SORT: %s", sort_name(g_fm_sort));
+    cnv_text(c, x, f.bottom - 3 * gh, scl, DOS_DIM, buf);
+    cnv_text_fit_center(c, f.bottom - 2 * gh, scl, DOS_DIM,
+                        "POWER OPEN   HOLD POWER INFO   BOTH VOL BACK");
+
+    free(sizes);
+    free(label);
+    free(value);
+    free(store);
+}
+
+static void fm_render_general(canvas *c, fm_state *s)
+{
+    menu_frame f;
+    static const char *labels[] = { "NEWEST FIRST", "NAME A-Z", "SIZE BIG -> SMALL" };
+    const char *v[3] = { NULL, NULL, NULL };
+
+    menu_frame_geom(c, &f);
+    draw_menu_frame(c, &f, "GENERAL / SORT");
+    fm_draw_rows(c, s, 3, labels, v);
+
+    int gh = BM_FONT_H * ui_scale(c->w);
+    cnv_text_center(c, f.bottom - 2 * gh, ui_scale(c->w), DOS_DIM,
+                    "POWER APPLY   BOTH VOL BACK");
+}
+
+static void fm_render_help(canvas *c)
+{
+    menu_frame f;
+    static const char *lines[] = {
+        "FILE MANAGER",
+        "VOL + / -     MOVE",
+        "POWER         OPEN",
+        "HOLD POWER    RENAME / DELETE",
+        "BOTH VOL      BACK",
+        "",
+        "FOLDERS FIRST, THEN FILES.",
+        "SORTING LIVES IN [GENERAL].",
+        "TOUCH A ROW TO ACTIVATE IT.",
+        "",
+        "POWER = OK",
+    };
+
+    menu_frame_geom(c, &f);
+    draw_menu_frame(c, &f, "FILE MANAGER");
+    int s = ui_scale(c->w);
+    int gh = BM_FONT_H * s;
+    int step = gh + gh / 3;
+    int n = (int)(sizeof(lines) / sizeof(lines[0]));
+    int y = f.body_y + ((f.bottom - f.body_y) - n * step) / 2;
+    int x = f.x + 3 * BM_FONT_ADVANCE * s;
+
+    for (int i = 0; i < n; i++) {
+        cnv_text(c, x, y, s, i == 0 ? DOS_BRIGHT : DOS_FG, lines[i]);
+        y += step;
+    }
+}
+
+static void fm_render_action(canvas *c, fm_state *s)
+{
+    menu_frame f;
+    const char *labels[4];
+    const char *v[4] = { NULL, NULL, NULL, NULL };
+    int n = 0;
+
+    if (!s->is_dir) labels[n++] = "OPEN";
+    labels[n++] = "RENAME";
+    labels[n++] = "DELETE";
+    labels[n++] = "CANCEL";
+
+    if (s->sel >= n) s->sel = n - 1;
+    menu_frame_geom(c, &f);
+    draw_menu_frame(c, &f, "FILE INFO");
+    fm_draw_rows(c, s, n, labels, v);
+
+    int gh = BM_FONT_H * ui_scale(c->w);
+    char buf[300];
+    snprintf(buf, sizeof(buf), "%.60s", s->file);
+    cnv_text_center(c, f.bottom - 3 * gh, ui_scale(c->w), DOS_DIM, buf);
+    cnv_text_center(c, f.bottom - 2 * gh, ui_scale(c->w), DOS_DIM,
+                    "POWER SELECT   BOTH VOL BACK");
+}
+
+static void fm_render_confirm(canvas *c, fm_state *s, int running)
+{
+    menu_frame f;
+    int scl = ui_scale(c->w);
+    int gh = BM_FONT_H * scl;
+    char name[64], buf[300];
+    const char *labels[2] = { running ? "CLOSE" : "OPEN", "CANCEL" };
+    const char *v[2] = { NULL, NULL };
+
+    snprintf(name, sizeof(name), "%.5s", s->file);
+    menu_frame_geom(c, &f);
+    draw_menu_frame(c, &f, "AEMULATOR");
+
+    fm_draw_rows(c, s, 2, labels, v);
+    cnv_text_center(c, f.body_y + 7 * gh, scl, DOS_BRIGHT,
+                    running ? "CLOSE THIS FIRMWARE?" : "OPEN THIS FIRMWARE?");
+    snprintf(buf, sizeof(buf), "%s....IMG", name);
+    cnv_text_center(c, f.body_y + 9 * gh, scl, DOS_FG, buf);
+    cnv_text_center(c, f.body_y + 11 * gh, scl, DOS_FG, "VIA AEMULATOR");
+    cnv_text_fit_center(c, f.bottom - 2 * gh, scl, DOS_DIM, "POWER SELECT   BOTH VOL BACK");
+}
+
+static void fm_render_rename(canvas *c, fm_state *s)
+{
+    menu_frame f;
+    int scl = ui_scale(c->w);
+    int gh = BM_FONT_H * scl;
+    char buf[300];
+
+    menu_frame_geom(c, &f);
+    draw_menu_frame(c, &f, "RENAME");
+    snprintf(buf, sizeof(buf), "NAME: %s", s->edit);
+    upcase(buf, sizeof(buf), buf);
+    cnv_text(c, f.x + 3 * BM_FONT_ADVANCE * scl, f.body_y + 3 * gh, scl, DOS_FG, buf);
+    cnv_text_fit_center(c, f.bottom - 2 * gh, scl, DOS_DIM,
+                        "POWER OK   BOTH VOL CANCEL");
+}
+
+static const char *emu_res_name(int w, int h)
+{
+    static char buf[32];
+    snprintf(buf, sizeof(buf), "%dX%d", w, h);
+    return buf;
+}
+
+static void fm_render_emu(canvas *c, fm_state *s)
+{
+    menu_frame f;
+    char rows[8][300];
+    const char *label[8];
+    const char *val[8];
+    int scl = ui_scale(c->w);
+    int gh = BM_FONT_H * scl;
+    char res[32], name[300];
+    int n = 0;
+
+    snprintf(name, sizeof(name), "%s", s->file);
+    snprintf(rows[n], 300, "PROFILE: %s", s->cfg_img ? name : "DEFAULT");
+    label[n] = rows[n]; val[n] = NULL; n++;
+
+    snprintf(rows[n], 300, "3-BUTTON NAV: %s", s->cfg.nav3 ? "ON" : "OFF");
+    label[n] = rows[n]; val[n] = NULL; n++;
+
+    snprintf(rows[n], 300, "RESOLUTION: %s", emu_res_name(s->cfg.w, s->cfg.h));
+    label[n] = rows[n]; val[n] = NULL; n++;
+
+    snprintf(rows[n], 300, "AUDIO: %s", s->cfg.audio ? "ON" : "OFF");
+    label[n] = rows[n]; val[n] = NULL; n++;
+
+    snprintf(rows[n], 300, "TOUCH: %s", s->cfg.touch ? "ON" : "OFF");
+    label[n] = rows[n]; val[n] = NULL; n++;
+
+    snprintf(rows[n], 300, "GPU ACCEL: DISABLED");
+    label[n] = rows[n]; val[n] = NULL; n++;
+
+    snprintf(rows[n], 300, "DELETE GUEST DATA");
+    label[n] = rows[n]; val[n] = NULL; n++;
+
+    snprintf(rows[n], 300, "SAVE");
+    label[n] = rows[n]; val[n] = NULL; n++;
+
+    (void)res;
+    menu_frame_geom(c, &f);
+    draw_menu_frame(c, &f, "AEMULATOR SETTINGS");
+    fm_draw_rows(c, s, n, label, val);
+    cnv_text_fit_center(c, f.bottom - 2 * gh, scl, DOS_DIM,
+                        s->from_image ? "POWER CHANGE / SAVE   BOTH VOL OPEN"
+                                      : "POWER CHANGE / SAVE   BOTH VOL BACK");
+}
+
+static void fm_render_save(canvas *c, fm_state *s)
+{
+    menu_frame f;
+    const char *labels[2] = { "THIS IMAGE", "GLOBAL SETTING" };
+    const char *v[2] = { NULL, NULL };
+    int scl = ui_scale(c->w);
+    int gh = BM_FONT_H * scl;
+
+    menu_frame_geom(c, &f);
+    draw_menu_frame(c, &f, "SAVE SETTINGS");
+    fm_draw_rows(c, s, 2, labels, v);
+    cnv_text_center(c, f.body_y + 6 * gh, scl, DOS_FG, "SAVE FOR THIS FIRMWARE");
+    cnv_text_center(c, f.body_y + 8 * gh, scl, DOS_FG, "OR AS A GLOBAL SETTING?");
+    cnv_text_fit_center(c, f.bottom - 2 * gh, scl, DOS_DIM, "POWER SELECT   BOTH VOL BACK");
+}
+
+static void fm_render_wipe(canvas *c, fm_state *s)
+{
+    menu_frame f;
+    const char *labels[2] = { "DELETE", "CANCEL" };
+    const char *v[2] = { NULL, NULL };
+    int scl = ui_scale(c->w);
+    int gh = BM_FONT_H * scl;
+    char buf[300];
+
+    menu_frame_geom(c, &f);
+    draw_menu_frame(c, &f, "DELETE GUEST DATA");
+    fm_draw_rows(c, s, 2, labels, v);
+    snprintf(buf, sizeof(buf), "WIPE DATA FOR %.40s ?", s->file);
+    cnv_text_center(c, f.body_y + 6 * gh, scl, DOS_WARN, buf);
+    cnv_text_fit_center(c, f.bottom - 2 * gh, scl, DOS_DIM, "POWER SELECT   BOTH VOL BACK");
+}
+
+static void fm_render_delete(canvas *c, fm_state *s)
+{
+    menu_frame f;
+    const char *labels[2] = { "DELETE", "CANCEL" };
+    const char *v[2] = { NULL, NULL };
+    int scl = ui_scale(c->w);
+    int gh = BM_FONT_H * scl;
+    char buf[300];
+
+    menu_frame_geom(c, &f);
+    draw_menu_frame(c, &f, "DELETE FILE");
+    fm_draw_rows(c, s, 2, labels, v);
+    snprintf(buf, sizeof(buf), "DELETE %.46s ?", s->file);
+    cnv_text_center(c, f.body_y + 6 * gh, scl, DOS_WARN, buf);
+    cnv_text_fit_center(c, f.bottom - 2 * gh, scl, DOS_DIM, "POWER SELECT   BOTH VOL BACK");
+}
+
+static void fm_render(canvas *c, fm_state *s)
+{
+    switch (s->state) {
+    case FM_HELP: fm_render_help(c); break;
+    case FM_LIST: fm_render_list(c, s); break;
+    case FM_GENERAL: fm_render_general(c, s); break;
+    case FM_ACTION: fm_render_action(c, s); break;
+    case FM_CONFIRM: fm_render_confirm(c, s, g_emu_pid > 0); break;
+    case FM_RENAME: fm_render_rename(c, s); break;
+    case FM_EMU: fm_render_emu(c, s); break;
+    case FM_SAVE: fm_render_save(c, s); break;
+    case FM_WIPE: fm_render_wipe(c, s); break;
+    case FM_DELETE: fm_render_delete(c, s); break;
+    default: break;
+    }
+}
+
+static int rm_tree(const char *path)
+{
+    DIR *d = opendir(path);
+    if (!d) return unlink(path) == 0;
+    struct dirent *de;
+    while ((de = readdir(d))) {
+        char p[PATH_MAX];
+        struct stat st;
+        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+        snprintf(p, sizeof(p), "%s/%s", path, de->d_name);
+        if (lstat(p, &st) < 0) continue;
+        if (S_ISDIR(st.st_mode)) rm_tree(p);
+        else unlink(p);
+    }
+    closedir(d);
+    return rmdir(path) == 0;
+}
+
+static void guest_path(char *out, size_t n, const char *file)
+{
+    char safe[256];
+    size_t k = 0;
+
+    for (size_t i = 0; file[i] && k + 1 < sizeof(safe); i++) {
+        char ch = file[i];
+        if (ch == '/' || ch == '\\' || ch == ' ') ch = '_';
+        safe[k++] = ch;
+    }
+    safe[k] = 0;
+    snprintf(out, n, "%s/guests/%s", g_data_dir, safe);
+}
+
+static void emu_write_request(const char *file, const emu_cfg *cfg)
+{
+    char req[PATH_MAX], tmp[PATH_MAX];
+    FILE *f;
+
+    mkdir(g_data_dir, 0755);
+    snprintf(req, sizeof(req), "%s/emulator.request", g_data_dir);
+    snprintf(tmp, sizeof(tmp), "%s.tmp", req);
+    f = fopen(tmp, "w");
+    if (!f) return;
+    fprintf(f, "IMAGE=%s\nNAV3=%d\nAUDIO=%d\nTOUCH=%d\nWIDTH=%d\nHEIGHT=%d\n",
+            file, cfg->nav3, cfg->audio, cfg->touch, cfg->w, cfg->h);
+    fclose(f);
+    rename(tmp, req);
+}
+
+static pid_t g_emu_pid = -1;
+static int g_emu_vnc = -1;
+
+static void emu_stop(void)
+{
+    if (g_emu_pid > 0) {
+        kill(-g_emu_pid, SIGTERM);
+        kill(g_emu_pid, SIGTERM);
+        int st;
+        for (int i = 0; i < 20; i++) {
+            if (waitpid(g_emu_pid, &st, WNOHANG) == g_emu_pid) break;
+            usleep(100000);
+        }
+        if (waitpid(g_emu_pid, &st, WNOHANG) == 0) {
+            kill(-g_emu_pid, SIGKILL);
+            kill(g_emu_pid, SIGKILL);
+            waitpid(g_emu_pid, &st, 0);
+        }
+    }
+    g_emu_pid = -1;
+    if (g_emu_vnc >= 0) close(g_emu_vnc);
+    g_emu_vnc = -1;
+    bm_log("emulator: stopped");
+}
+
+static int emu_start(const char *file, const emu_cfg *cfg)
+{
+    char log[PATH_MAX], script[PATH_MAX];
+    pid_t pid;
+
+    if (g_emu_pid > 0) return 1;
+    emu_write_request(file, cfg);
+
+    snprintf(log, sizeof(log), "%s/emulator.log", g_fm_root);
+    snprintf(script, sizeof(script), "%s/emulator.sh", g_mod_dir);
+
+    pid = fork();
+    if (pid < 0) {
+        bm_log("emulator: fork failed: %s", strerror(errno));
+        return 0;
+    }
+    if (pid == 0) {
+        int fd = open(log, O_WRONLY | O_CREAT | O_APPEND, 0644);
+        if (fd >= 0) {
+            dup2(fd, 1);
+            dup2(fd, 2);
+            if (fd > 2) close(fd);
+        }
+        setpgid(0, 0);
+        execl("/system/bin/sh", "sh", script, file, (char *)NULL);
+        _exit(127);
+    }
+    g_emu_pid = pid;
+    bm_log("emulator: started pid %d for %s", (int)pid, file);
+    return 1;
+}
+
+static int read_full(int fd, void *buf, size_t n)
+{
+    char *p = buf;
+    while (n > 0) {
+        ssize_t r = recv(fd, p, n, 0);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) return 0;
+        p += r;
+        n -= (size_t)r;
+    }
+    return 1;
+}
+
+typedef struct {
+    int fd, w, h;
+    uint32_t *px;
+    int connected;
+} rfb;
+
+static int rfb_connect(rfb *r)
+{
+    struct sockaddr_in a;
+    char ver[13];
+    unsigned char pad[3];
+    unsigned char pf[16];
+    unsigned char init[1] = { 1 };
+    unsigned char enc[10];
+    int32_t result;
+    uint32_t name_len;
+    char name[256];
+
+    int stage = 0;
+    memset(r, 0, sizeof(*r));
+    r->fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (r->fd < 0) return 0;
+
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_port = htons(5900);
+    inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+
+    if (connect(r->fd, (struct sockaddr *)&a, sizeof(a)) < 0) {
+        close(r->fd);
+        r->fd = -1;
+        return 0;
+    }
+
+    stage = 1;
+    if (!read_full(r->fd, ver, 12)) goto fail;
+    ver[12] = 0;
+    const char *server = "RFB 003.008\n";
+    if (send(r->fd, server, 12, 0) != 12) goto fail;
+    stage = 2;
+    unsigned char nt;
+    if (!read_full(r->fd, &nt, 1)) goto fail;
+    stage = 3;
+    if (nt == 0) goto fail;
+    unsigned char *types = malloc(nt);
+    if (!types) goto fail;
+    if (!read_full(r->fd, types, nt)) { free(types); goto fail; }
+    int has_none = 0;
+    for (int i = 0; i < nt; i++) if (types[i] == 1) has_none = 1;
+    free(types);
+    if (!has_none) goto fail;
+    unsigned char choose = 1;
+    stage = 4;
+    if (send(r->fd, &choose, 1, 0) != 1) goto fail;
+    stage = 5;
+    if (!read_full(r->fd, &result, 4)) goto fail;
+    if (result != 0) goto fail;
+    stage = 6;
+    if (send(r->fd, init, 1, 0) != 1) goto fail;
+
+    unsigned char sh[24];
+    stage = 7;
+    if (!read_full(r->fd, sh, 24)) goto fail;
+    stage = 8;
+    r->w = (sh[0] << 8) | sh[1];
+    r->h = (sh[2] << 8) | sh[3];
+    name_len = ((uint32_t)sh[20] << 24) | ((uint32_t)sh[21] << 16) |
+               ((uint32_t)sh[22] << 8) | sh[23];
+    if (name_len > sizeof(name) - 1) name_len = sizeof(name) - 1;
+    if (name_len && !read_full(r->fd, name, name_len)) goto fail;
+    stage = 9;
+
+    memset(pf, 0, sizeof(pf));
+    pf[0] = 32; pf[1] = 24; pf[2] = 0; pf[3] = 1;
+    pf[4] = 255; pf[5] = 255; pf[6] = 255;
+    pf[7] = 0; pf[8] = 8; pf[9] = 16;
+    unsigned char setpf[20];
+    setpf[0] = 0; setpf[1] = 0; setpf[2] = 0; setpf[3] = 0;
+    memcpy(setpf + 4, pf, 16);
+    if (send(r->fd, setpf, 20, 0) != 20) goto fail;
+
+    uint32_t e0 = 0, e1 = (uint32_t)-223;
+    enc[0] = 2; enc[1] = 0; enc[2] = 0; enc[3] = 2;
+    enc[4] = (unsigned char)(e0 >> 24); enc[5] = (unsigned char)(e0 >> 16);
+    enc[6] = (unsigned char)(e0 >> 8); enc[7] = (unsigned char)e0;
+    enc[8] = (unsigned char)(e1 >> 24); enc[9] = (unsigned char)(e1 >> 16);
+    if (send(r->fd, enc, 10, 0) != 10) goto fail;
+    (void)pad;
+    r->px = calloc((size_t)r->w * r->h, 4);
+    if (!r->px) goto fail;
+    r->connected = 1;
+    bm_log("vnc: connected %dx%d", r->w, r->h);
+    return 1;
+
+fail:
+    bm_log("vnc: handshake failed at stage %d (%s)", stage, strerror(errno));
+    if (r->fd >= 0) close(r->fd);
+    r->fd = -1;
+    return 0;
+}
+
+static void rfb_close(rfb *r)
+{
+    if (r->fd >= 0) close(r->fd);
+    free(r->px);
+    r->px = NULL;
+    r->fd = -1;
+    r->connected = 0;
+}
+
+static int rfb_update(rfb *r)
+{
+    unsigned char type;
+    if (!read_full(r->fd, &type, 1)) return 0;
+
+    if (type == 0) {
+        unsigned char head[3];
+        if (!read_full(r->fd, head, 3)) return 0;
+        int nr = (head[1] << 8) | head[2];
+        for (int i = 0; i < nr; i++) {
+            unsigned char rh[12];
+            if (!read_full(r->fd, rh, 12)) return 0;
+            int x = (rh[0] << 8) | rh[1];
+            int y = (rh[2] << 8) | rh[3];
+            int w = (rh[4] << 8) | rh[5];
+            int h = (rh[6] << 8) | rh[7];
+            int32_t enc = ((int32_t)(unsigned char)rh[8] << 24) |
+                          ((int32_t)(unsigned char)rh[9] << 16) |
+                          ((int32_t)(unsigned char)rh[10] << 8) |
+                          (int32_t)(unsigned char)rh[11];
+            if (enc == 0) {
+                if (x < 0 || y < 0 || w <= 0 || h <= 0) continue;
+                if (x + w > r->w) w = r->w - x;
+                if (y + h > r->h) h = r->h - y;
+                if (w <= 0 || h <= 0) continue;
+                size_t stride = (size_t)w * 4;
+                unsigned char *line = malloc(stride);
+                if (!line) return 0;
+                for (int row = 0; row < h; row++) {
+                    if (!read_full(r->fd, line, stride)) { free(line); return 0; }
+                    uint32_t *dst = r->px + (size_t)(y + row) * r->w + x;
+                    for (int col = 0; col < w; col++) {
+                        dst[col] = (uint32_t)line[col * 4] |
+                                   ((uint32_t)line[col * 4 + 1] << 8) |
+                                   ((uint32_t)line[col * 4 + 2] << 16);
+                    }
+                }
+                free(line);
+            } else if (enc == -223) {
+                unsigned char dh[4];
+                if (!read_full(r->fd, dh, 4)) return 0;
+                int nw = (dh[0] << 8) | dh[1];
+                int nh = (dh[2] << 8) | dh[3];
+                uint32_t *np = realloc(r->px, (size_t)nw * nh * 4);
+                if (!np) return 0;
+                r->px = np;
+                r->w = nw;
+                r->h = nh;
+                memset(r->px, 0, (size_t)nw * nh * 4);
+            } else {
+                return 0;
+            }
+        }
+    } else if (type == 1) {
+        unsigned char h[5];
+        if (!read_full(r->fd, h, 5)) return 0;
+        int n = (h[3] << 8) | h[4];
+        unsigned char rgb[6];
+        for (int i = 0; i < n; i++)
+            if (!read_full(r->fd, rgb, 6)) return 0;
+    } else if (type == 2) {
+        /* bell */
+    } else if (type == 3) {
+        unsigned char h[7];
+        if (!read_full(r->fd, h, 7)) return 0;
+        uint32_t len = ((uint32_t)h[3] << 24) | ((uint32_t)h[4] << 16) |
+                       ((uint32_t)h[5] << 8) | h[6];
+        unsigned char tmp[256];
+        while (len) {
+            size_t n = len > sizeof(tmp) ? sizeof(tmp) : len;
+            if (!read_full(r->fd, tmp, n)) return 0;
+            len -= (uint32_t)n;
+        }
+    } else {
+        return 0;
+    }
+    return 1;
+}
+
+static void rfb_pointer(rfb *r, int x, int y, int mask)
+{
+    if (r->fd < 0) return;
+    unsigned char m[6];
+    if (x < 0) x = 0;
+    if (y < 0) y = 0;
+    if (x >= r->w) x = r->w - 1;
+    if (y >= r->h) y = r->h - 1;
+    m[0] = 5; m[1] = (unsigned char)mask;
+    m[2] = (unsigned char)(x >> 8); m[3] = (unsigned char)x;
+    m[4] = (unsigned char)(y >> 8); m[5] = (unsigned char)y;
+    send(r->fd, m, 6, 0);
+}
+
+static void rfb_draw(canvas *c, const rfb *r)
+{
+    int dw, dh, dx, dy;
+    if (!r->px || r->w <= 0 || r->h <= 0) return;
+    cnv_fill(c, 0x000000);
+
+    if ((long long)c->w * r->h <= (long long)c->h * r->w) {
+        dw = c->w;
+        dh = (int)((long long)r->h * dw / r->w);
+    } else {
+        dh = c->h;
+        dw = (int)((long long)r->w * dh / r->h);
+    }
+    dx = (c->w - dw) / 2;
+    dy = (c->h - dh) / 2;
+
+    for (int y = 0; y < dh; y++) {
+        int sy = (int)((long long)y * r->h / dh);
+        uint32_t *src = r->px + (size_t)sy * r->w;
+        uint32_t *dst = c->px + (size_t)(dy + y) * c->w + dx;
+        for (int x = 0; x < dw; x++) {
+            int sx = (int)((long long)x * r->w / dw);
+            dst[x] = src[sx] & 0x00ffffff;
+        }
+    }
+}
+
+static int touch_state(int *x, int *y, int *down)
+{
+    static struct bm_input_event evs[64];
+    int changed = 0;
+
+    if (g_touch_fd < 0) return 0;
+    for (;;) {
+        ssize_t r = read(g_touch_fd, evs, sizeof(evs));
+        if (r <= 0) break;
+        size_t cnt = (size_t)r / sizeof(evs[0]);
+        for (size_t i = 0; i < cnt; i++) {
+            struct bm_input_event *e = &evs[i];
+            if (e->type == EV_ABS_) {
+                if (e->code == ABS_MT_POSITION_X_) { g_touch_x = e->value; changed = 1; }
+                else if (e->code == ABS_MT_POSITION_Y_) { g_touch_y = e->value; changed = 1; }
+                else if (e->code == ABS_MT_TRACKING_ID_) {
+                    g_touch_down = e->value >= 0;
+                    changed = 1;
+                }
+            } else if (e->type == EV_KEY_ && e->code == KEY_BTN_TOUCH_) {
+                g_touch_down = e->value != 0;
+                changed = 1;
+            }
+        }
+    }
+    if (x) *x = g_touch_x;
+    if (y) *y = g_touch_y;
+    if (down) *down = g_touch_down;
+    return changed;
+}
+
+enum { EMU_VIEW, EMU_QUICK, EMU_QUICK_SETTINGS };
+
+static int emu_run(canvas *c, fm_state *s)
+{
+    rfb r;
+    int connected = 0;
+    long long started = now_ms();
+    int dirty = 1;
+    int down = 0, last_down = 0, last_x = -1, last_y = -1;
+    int vol_up = 0, vol_down = 0, chord = 0;
+    long long chord_at = 0;
+    int view = EMU_VIEW;
+    int qsel = 0;
+    int quick_rows = 3;
+
+    memset(&r, 0, sizeof(r));
+    r.fd = -1;
+
+    while (g_emu_pid > 0 && now_ms() - started < 15000) {
+        if (rfb_connect(&r)) { connected = 1; break; }
+        usleep(300000);
+    }
+    if (!connected) {
+        bm_log("vnc: no server after 15s");
+        snprintf(g_notice_buf, sizeof(g_notice_buf), "emulator did not expose a display");
+        g_notice = g_notice_buf;
+        return 0;
+    }
+
+    touch_flush();
+
+    while (g_emu_pid > 0) {
+        struct pollfd pfd[2 + MAX_KEYS];
+        int np = 0;
+        pfd[np].fd = r.fd; pfd[np].events = POLLIN; pfd[np].revents = 0; np++;
+
+        int touch_idx = -1;
+        if (g_touch_fd >= 0) {
+            touch_idx = np;
+            pfd[np].fd = g_touch_fd; pfd[np].events = POLLIN; pfd[np].revents = 0; np++;
+        }
+        for (int i = 0; i < g_nkeys; i++) {
+            pfd[np].fd = g_kfds[i].fd; pfd[np].events = POLLIN; pfd[np].revents = 0; np++;
+        }
+
+        poll(pfd, (nfds_t)np, 30);
+        if (g_disp.type == 2) drm_keepalive();
+
+        if (pfd[0].revents & POLLIN) {
+            if (!rfb_update(&r)) {
+                bm_log("vnc: update failed, reconnecting");
+                rfb_close(&r);
+                connected = 0;
+                for (int i = 0; i < 20 && g_emu_pid > 0; i++) {
+                    usleep(300000);
+                    if (rfb_connect(&r)) { connected = 1; break; }
+                }
+                if (!connected) break;
+            }
+            if (view == EMU_VIEW) dirty = 1;
+        }
+
+        int tx, ty, td;
+        if (touch_idx >= 0 && (pfd[touch_idx].revents & POLLIN)) {
+            if (touch_state(&tx, &ty, &td)) {
+                int span = g_touch_xmax - g_touch_xmin + 1;
+                int span_y = g_touch_ymax - g_touch_ymin + 1;
+                int cx = (tx - g_touch_xmin) * c->w / span;
+                int cy = (ty - g_touch_ymin) * c->h / span_y;
+                if (view == EMU_VIEW) {
+                    int dw, dh, dx, dy;
+                    if ((long long)c->w * r.h <= (long long)c->h * r.w) {
+                        dw = c->w; dh = (int)((long long)r.h * dw / r.w);
+                    } else {
+                        dh = c->h; dw = (int)((long long)r.w * dh / r.h);
+                    }
+                    dx = (c->w - dw) / 2;
+                    dy = (c->h - dh) / 2;
+                    if (cx >= dx && cx < dx + dw && cy >= dy && cy < dy + dh) {
+                        rfb_pointer(&r, (cx - dx) * r.w / dw, (cy - dy) * r.h / dh, td ? 1 : 0);
+                    }
+                }
+            }
+        }
+
+        struct key_event ev[32];
+        int n = input_drain(ev, 32);
+        for (int i = 0; i < n; i++) {
+            struct key_event *e = &ev[i];
+            int *st = e->code == KEY_VOLUMEUP_ ? &vol_up :
+                      e->code == KEY_VOLUMEDOWN_ ? &vol_down : NULL;
+            if (!st) continue;
+            if (e->value == 1) {
+                if (*st) continue;
+                *st = 1;
+                if (vol_up && vol_down && !chord) {
+                    chord = 1;
+                    chord_at = now_ms();
+                }
+            } else if (e->value == 0) {
+                *st = 0;
+                if (chord) {
+                    if (now_ms() - chord_at < 700) {
+                        if (view == EMU_QUICK) {
+                            view = EMU_VIEW;
+                            dirty = 1;
+                        } else {
+                            view = EMU_QUICK;
+                            qsel = 0;
+                            dirty = 1;
+                        }
+                    }
+                    chord = 0;
+                }
+            }
+        }
+
+        if (chord && now_ms() - chord_at >= 700 && view == EMU_VIEW) {
+            view = EMU_QUICK;
+            qsel = 0;
+            dirty = 1;
+        }
+
+        if (view == EMU_QUICK) {
+            struct { int code; int value; } dummy = { 0, 0 };
+            (void)dummy;
+            int mv = 0, act = 0;
+            for (int i = 0; i < n; i++) {
+                if (ev[i].value != 1) continue;
+                if (ev[i].code == KEY_VOLUMEUP_) mv = -1;
+                else if (ev[i].code == KEY_VOLUMEDOWN_) mv = 1;
+                else if (ev[i].code == KEY_POWER_) act = 1;
+            }
+            if (mv) { qsel = (qsel + quick_rows + mv) % quick_rows; dirty = 1; }
+            if (act) {
+                if (qsel == 0) { view = EMU_VIEW; dirty = 1; }
+                else if (qsel == 1) {
+                    s->state = FM_EMU;
+                    fm_render(c, s);
+                    disp_commit(c);
+                    emu_settings_screen(c, s);
+                    s->state = FM_CONFIRM;
+                    dirty = 1;
+                } else if (qsel == 2) {
+                    emu_stop();
+                    break;
+                }
+            }
+        }
+
+        if ((dirty || view == EMU_QUICK) && g_disp.type) {
+            rfb_draw(c, &r);
+            if (view == EMU_QUICK) {
+                menu_frame f;
+                int scl = ui_scale(c->w);
+                int gh = BM_FONT_H * scl;
+                static const char *lbl[] = { "RESUME", "SETTINGS", "CLOSE" };
+                menu_frame_geom(c, &f);
+                cnv_rect(c, 0, 0, c->w, c->h, 0x000000);
+                cnv_rect(c, f.x, f.top, f.w, f.bottom - f.top, 0x0a0a0a);
+                draw_menu_frame(c, &f, "EMULATOR MENU");
+                int y = f.body_y + 3 * gh;
+                for (int i = 0; i < 3; i++) {
+                    if (i == qsel)
+                        cnv_rect(c, f.x + 2 * BM_FONT_ADVANCE * scl, y - gh / 2,
+                                 f.w - 4 * BM_FONT_ADVANCE * scl, gh + gh / 2, DOS_SEL_BG);
+                    cnv_text(c, f.x + 4 * BM_FONT_ADVANCE * scl, y, scl,
+                             i == qsel ? DOS_SEL_FG : DOS_FG, lbl[i]);
+                    y += gh + gh / 2;
+                }
+                cnv_text_center(c, f.bottom - 2 * gh, scl, DOS_DIM,
+                                "VOL +/- MOVE   POWER OK");
+            }
+            disp_commit(c);
+            dirty = 0;
+        }
+        (void)last_down;
+        (void)last_x;
+        (void)last_y;
+        (void)down;
+    }
+
+    rfb_close(&r);
+    return 1;
+}
+
+static void fm_open_selected(fm_state *s)
+{
+    char full[PATH_MAX];
+    snprintf(full, sizeof(full), "%s/%s", s->cwd, s->file);
+    if (s->is_dir) {
+        fm_load(s, full);
+        s->state = FM_LIST;
+        s->sel = 0;
+        return;
+    }
+    if (has_img_ext(s->file)) {
+        emu_cfg_for(&s->store, s->file, &s->cfg, &s->cfg_img);
+        s->from_image = 1;
+        s->state = FM_EMU;
+        s->sel = 0;
+    } else {
+        snprintf(g_notice_buf, sizeof(g_notice_buf), "only .img files can be opened");
+        g_notice = g_notice_buf;
+    }
+}
+
+static void fm_do_delete(fm_state *s)
+{
+    char full[PATH_MAX];
+    snprintf(full, sizeof(full), "%s/%s", s->cwd, s->file);
+    if (rm_tree(full)) {
+        bm_log("filemanager: deleted %s", full);
+        fm_load(s, s->cwd);
+        s->state = FM_LIST;
+    } else {
+        snprintf(g_notice_buf, sizeof(g_notice_buf), "delete failed: %s", strerror(errno));
+        g_notice = g_notice_buf;
+    }
+}
+
+static int fm_run(canvas *c, fm_state *s)
+{
+    int dirty = 1;
+    int power_down = 0;
+    long long power_at = 0;
+    int vol_up = 0, vol_down = 0, chord = 0, chord_fired = 0;
+
+    touch_flush();
+    while (!s->done) {
+        if (g_disp.type && dirty) {
+            fm_render(c, s);
+            if (s->state == FM_RENAME) render_keyboard(c);
+            disp_commit(c);
+            dirty = 0;
+        }
+
+        struct pollfd pfd[1 + MAX_KEYS];
+        int np = 0;
+        int touch_idx = -1;
+        if (g_touch_fd >= 0) {
+            touch_idx = np;
+            pfd[np].fd = g_touch_fd; pfd[np].events = POLLIN; pfd[np].revents = 0; np++;
+        }
+        for (int i = 0; i < g_nkeys; i++) {
+            pfd[np].fd = g_kfds[i].fd; pfd[np].events = POLLIN; pfd[np].revents = 0; np++;
+        }
+        poll(pfd, (nfds_t)np, 30);
+        if (g_disp.type == 2) drm_keepalive();
+
+        if (touch_idx >= 0 && (pfd[touch_idx].revents & POLLIN)) {
+            int rx, ry;
+            if (touch_read(&rx, &ry)) {
+                int span = g_touch_xmax - g_touch_xmin + 1;
+                int span_y = g_touch_ymax - g_touch_ymin + 1;
+                int x = (rx - g_touch_xmin) * c->w / span;
+                int y = (ry - g_touch_ymin) * c->h / span_y;
+
+                if (s->state == FM_RENAME) {
+                    int row, col;
+                    if (kb_key_at(c, x, y, &row, &col)) kb_activate(-1, row, col);
+                    dirty = 1;
+                    continue;
+                }
+                if (s->state == FM_HELP) { s->state = FM_LIST; dirty = 1; continue; }
+                int hit = fm_row_at(c, x, y);
+                if (hit < 0) { dirty = 1; continue; }
+                if (s->state == FM_LIST) {
+                    if (hit == 0) {
+                        char up[PATH_MAX];
+                        snprintf(up, sizeof(up), "%s/..", s->cwd);
+                        fm_load(s, up);
+                        s->sel = 0;
+                    } else if (hit == 1) {
+                        s->state = FM_GENERAL;
+                        s->sel = g_fm_sort;
+                    } else if (hit - 2 < s->n) {
+                        s->sel = hit;
+                        snprintf(s->file, sizeof(s->file), "%s", s->e[hit - 2].name);
+                        s->is_dir = s->e[hit - 2].dir;
+                        fm_open_selected(s);
+                    }
+                } else {
+                    if (hit >= 0 && hit < 8) s->sel = hit;
+                    if (s->state == FM_GENERAL || s->state == FM_EMU)
+                        goto short_power;
+                    goto tap_activate;
+                }
+                dirty = 1;
+                continue;
+            }
+        }
+
+        struct key_event ev[32];
+        int n = input_drain(ev, 32);
+        for (int i = 0; i < n; i++) {
+            struct key_event *e = &ev[i];
+
+            if (e->code == KEY_POWER_) {
+                if (e->value == 1) { power_down = 1; power_at = now_ms(); }
+                else if (e->value == 0 && power_down) {
+                    power_down = 0;
+                    if (now_ms() - power_at >= 700) goto long_power;
+                    goto short_power;
+                }
+                continue;
+            }
+            if (e->code != KEY_VOLUMEUP_ && e->code != KEY_VOLUMEDOWN_) continue;
+
+            int *st = e->code == KEY_VOLUMEUP_ ? &vol_up : &vol_down;
+            if (e->value == 1) {
+                if (*st) continue;
+                *st = 1;
+                if (vol_up && vol_down && !chord) {
+                    chord = 1;
+                    chord_fired = 0;
+                    long long t = now_ms();
+                    (void)t;
+                }
+            } else if (e->value == 0) {
+                *st = 0;
+                if (chord) {
+                    if (!chord_fired) {
+                        chord_fired = 1;
+                        goto go_back;
+                    }
+                    chord = 0;
+                }
+                if (s->state == FM_LIST || s->state == FM_GENERAL) {
+                    int count = s->state == FM_LIST ? s->n + 2 : 3;
+                    if (e->code == KEY_VOLUMEUP_) s->sel = (s->sel + count - 1) % count;
+                    else s->sel = (s->sel + 1) % count;
+                    buzz(g_vibepath);
+                    dirty = 1;
+                } else if (s->state == FM_ACTION || s->state == FM_CONFIRM ||
+                           s->state == FM_SAVE || s->state == FM_WIPE ||
+                           s->state == FM_DELETE) {
+                    int count = s->state == FM_CONFIRM || s->state == FM_SAVE ||
+                                s->state == FM_WIPE || s->state == FM_DELETE ? 2 : 4;
+                    if (s->state == FM_ACTION && s->is_dir) count = 3;
+                    if (e->code == KEY_VOLUMEUP_) s->sel = (s->sel + count - 1) % count;
+                    else s->sel = (s->sel + 1) % count;
+                    buzz(g_vibepath);
+                    dirty = 1;
+                } else if (s->state == FM_EMU) {
+                    if (e->code == KEY_VOLUMEUP_) s->sel = (s->sel + 7) % 8;
+                    else s->sel = (s->sel + 1) % 8;
+                    buzz(g_vibepath);
+                    dirty = 1;
+                }
+            }
+        }
+
+        if (s->state == FM_RENAME && g_kb_done) {
+            g_kb_done = 0;
+            if (!g_kb_cancel) {
+                char full[PATH_MAX], dst[PATH_MAX];
+                snprintf(full, sizeof(full), "%s/%s", s->cwd, s->file);
+                snprintf(dst, sizeof(dst), "%s/%s", s->cwd, s->edit);
+                if (rename(full, dst) == 0) {
+                    fm_load(s, s->cwd);
+                    s->state = FM_LIST;
+                    s->sel = 0;
+                } else {
+                    snprintf(g_notice_buf, sizeof(g_notice_buf), "rename failed: %s", strerror(errno));
+                    g_notice = g_notice_buf;
+                    s->state = FM_LIST;
+                }
+            } else {
+                s->state = FM_ACTION;
+            }
+            g_kb_cancel = 0;
+            dirty = 1;
+        }
+        continue;
+
+short_power:
+        if (s->state == FM_RENAME) { g_kb_done = 1; continue; }
+        if (s->state == FM_HELP) { s->state = FM_LIST; dirty = 1; continue; }
+        if (s->state == FM_LIST) {
+            if (s->sel == 0) {
+                char up[PATH_MAX];
+                snprintf(up, sizeof(up), "%s/..", s->cwd);
+                fm_load(s, up);
+                s->sel = 0;
+            } else if (s->sel == 1) {
+                s->state = FM_GENERAL;
+                s->sel = g_fm_sort;
+            } else if (s->sel - 2 < s->n) {
+                snprintf(s->file, sizeof(s->file), "%s", s->e[s->sel - 2].name);
+                s->is_dir = s->e[s->sel - 2].dir;
+                fm_open_selected(s);
+            }
+            dirty = 1;
+            continue;
+        }
+        if (s->state == FM_GENERAL) {
+            g_fm_sort = s->sel;
+            fm_sort_save();
+            fm_load(s, s->cwd);
+            s->state = FM_LIST;
+            s->sel = 0;
+            dirty = 1;
+            continue;
+        }
+        if (s->state == FM_ACTION || s->state == FM_CONFIRM ||
+            s->state == FM_SAVE || s->state == FM_WIPE ||
+            s->state == FM_DELETE) {
+            goto tap_activate;
+        }
+        if (s->state == FM_EMU) {
+            int row = s->sel;
+            if (row == 0) {
+                if (s->cfg_img) {
+                    s->cfg_img = 0;
+                    s->cfg = s->store.def;
+                } else {
+                    emu_cfg_for(&s->store, s->file, &s->cfg, &s->cfg_img);
+                }
+            } else if (row == 1) s->cfg.nav3 = !s->cfg.nav3;
+            else if (row == 2) {
+                int cur = 0;
+                for (int i = 0; i < EMU_NRES; i++)
+                    if (emu_res[i][0] == s->cfg.w && emu_res[i][1] == s->cfg.h) cur = i;
+                cur = (cur + 1) % EMU_NRES;
+                s->cfg.w = emu_res[cur][0];
+                s->cfg.h = emu_res[cur][1];
+            } else if (row == 3) s->cfg.audio = !s->cfg.audio;
+            else if (row == 4) s->cfg.touch = !s->cfg.touch;
+            else if (row == 6) { s->state = FM_WIPE; s->wipe_sel = 0; s->sel = 0; }
+            else if (row == 7) { s->state = FM_SAVE; s->save_sel = 0; s->sel = 0; }
+            dirty = 1;
+            continue;
+        }
+        continue;
+
+long_power:
+        if (s->state == FM_LIST && s->sel >= 2 && s->sel - 2 < s->n) {
+            snprintf(s->file, sizeof(s->file), "%s", s->e[s->sel - 2].name);
+            s->is_dir = s->e[s->sel - 2].dir;
+            s->state = FM_ACTION;
+            s->action_sel = 0;
+            s->sel = 0;
+            dirty = 1;
+        } else if (s->state == FM_CONFIRM && g_emu_pid > 0) {
+            emu_stop();
+            dirty = 1;
+        }
+        continue;
+
+tap_activate:
+        if (s->state == FM_ACTION) {
+            int nrow = s->is_dir ? 3 : 4;
+            if (s->sel >= nrow) s->sel = nrow - 1;
+            if (!s->is_dir && s->sel == 0) {
+                fm_open_selected(s);
+            } else if (s->sel == (s->is_dir ? 0 : 1)) {
+                snprintf(s->edit, sizeof(s->edit), "%s", s->file);
+                s->edit_len = (int)strlen(s->edit);
+                g_kb_buf = s->edit;
+                g_kb_cap = sizeof(s->edit) - 1;
+                g_kb_len = (size_t)s->edit_len;
+                g_kb_done = g_kb_cancel = 0;
+                s->state = FM_RENAME;
+                g_kb_open = 1;
+            } else if (s->sel == (s->is_dir ? 1 : 2)) {
+                s->state = FM_DELETE;
+                s->sel = 0;
+            } else {
+                s->state = FM_LIST;
+            }
+            dirty = 1;
+            continue;
+        }
+        if (s->state == FM_CONFIRM) {
+            if (s->sel == 0) {
+                if (g_emu_pid > 0) {
+                    emu_stop();
+                } else {
+                    emu_cfg_for(&s->store, s->file, &s->cfg, &s->cfg_img);
+                    emu_start(s->file, &s->cfg);
+                    emu_run(c, s);
+                }
+            }
+            s->state = FM_LIST;
+            s->from_image = 0;
+            dirty = 1;
+            continue;
+        }
+        if (s->state == FM_SAVE) {
+            if (s->save_sel == 0) {
+                emu_cfg_store(&s->store, s->file, &s->cfg);
+            } else {
+                s->store.def = s->cfg;
+            }
+            emu_store_save(&s->store);
+            s->state = s->from_image ? FM_CONFIRM : FM_EMU;
+            s->sel = s->from_image ? 0 : 7;
+            dirty = 1;
+            continue;
+        }
+        if (s->state == FM_WIPE) {
+            if (s->sel == 0) {
+                char gp[PATH_MAX];
+                guest_path(gp, sizeof(gp), s->file);
+                rm_tree(gp);
+                bm_log("emulator: wiped %s", gp);
+            }
+            s->state = FM_EMU;
+            s->sel = 6;
+            dirty = 1;
+            continue;
+        }
+        if (s->state == FM_DELETE) {
+            if (s->sel == 0) fm_do_delete(s);
+            else s->state = FM_LIST;
+            dirty = 1;
+            continue;
+        }
+        continue;
+
+go_back:
+        chord = 0;
+        vol_up = vol_down = 0;
+        if (s->state == FM_HELP) { s->done = 1; }
+        else if (s->state == FM_LIST) {
+            if (!strcmp(s->cwd, g_fm_root)) { s->done = 1; }
+            else {
+                char up[PATH_MAX];
+                snprintf(up, sizeof(up), "%s/..", s->cwd);
+                fm_load(s, up);
+                s->sel = 0;
+            }
+        } else if (s->state == FM_RENAME) {
+            g_kb_buf = NULL;
+            s->state = FM_ACTION;
+        } else if (s->state == FM_EMU && s->standalone) {
+            s->done = 1;
+        } else if (s->state == FM_EMU && s->from_image) {
+            s->state = FM_CONFIRM;
+            s->sel = 0;
+        } else if (s->state == FM_EMU || s->state == FM_GENERAL ||
+                   s->state == FM_ACTION || s->state == FM_CONFIRM ||
+                   s->state == FM_SAVE || s->state == FM_WIPE ||
+                   s->state == FM_DELETE) {
+            s->state = FM_LIST;
+        }
+        dirty = 1;
+    }
+    return 1;
+}
+
+static int file_manager(canvas *c)
+{
+    fm_state s;
+
+    struct stat st;
+
+    memset(&s, 0, sizeof(s));
+    s.state = FM_HELP;
+    s.sel = 0;
+    emu_store_load(&s.store);
+    fm_sort_file();
+    if (stat(g_fm_root, &st) < 0 && !strcmp(g_fm_root, "/sdcard") &&
+        stat("/data/media/0", &st) == 0)
+        g_fm_root = "/data/media/0";
+    fm_load(&s, g_fm_root);
+    s.state = FM_HELP;
+
+    fm_run(c, &s);
+    fm_free(&s);
+    return 1;
+}
+
+static void emu_settings_screen(canvas *c, fm_state *s)
+{
+    fm_state t;
+
+    memset(&t, 0, sizeof(t));
+    snprintf(t.file, sizeof(t.file), "%s", s->file);
+    t.store = s->store;
+    emu_cfg_for(&t.store, t.file, &t.cfg, &t.cfg_img);
+    t.state = FM_EMU;
+    t.standalone = 1;
+    t.sel = 0;
+    fm_run(c, &t);
+    s->store = t.store;
 }
 
 static int alpine_mounts(const char *root)
@@ -2057,6 +3749,7 @@ static int alpine_console(canvas *c)
 #define MENU_ANDROID 0
 #define MENU_ALPINE  1
 #define MENU_TIMEOUT 2
+#define MENU_FILEMANAGER 3
 
 static int menu_run(canvas *c, int timeout)
 {
@@ -2133,6 +3826,9 @@ static int menu_run(canvas *c, int timeout)
                             bm_log("menu: selected %s (touch)", g_items[1]);
                             return MENU_ALPINE;
                         }
+                    } else if (hit == MENU_FILEMANAGER) {
+                        bm_log("menu: file manager (touch)");
+                        return MENU_FILEMANAGER;
                     } else if (hit == MENU_HELP) {
                         help = 1;
                         dirty = 1;
@@ -2169,15 +3865,68 @@ static int menu_run(canvas *c, int timeout)
                     continue;
                 }
                 bm_log("menu: selected %s", g_items[sel]);
+                if (sel == MENU_FILEMANAGER)
+                    return MENU_FILEMANAGER;
                 return sel == 0 ? MENU_ANDROID : MENU_ALPINE;
             }
         }
     }
 }
 
+static void render_test(canvas *c, const char *screen, int timeout)
+{
+    if (!strcmp(screen, "help")) {
+        render_help(c);
+        return;
+    }
+    if (!strncmp(screen, "fm", 2) || !strncmp(screen, "emu", 3)) {
+        fm_state s;
+        memset(&s, 0, sizeof(s));
+        emu_store_load(&s.store);
+        fm_sort_file();
+        fm_load(&s, g_fm_root);
+        s.state = FM_LIST;
+        for (int i = 0; i < s.n; i++) {
+            if (!s.e[i].dir && has_img_ext(s.e[i].name)) {
+                snprintf(s.file, sizeof(s.file), "%s", s.e[i].name);
+                break;
+            }
+        }
+        if (!s.file[0]) snprintf(s.file, sizeof(s.file), "lineage-17.img");
+        if (!strcmp(screen, "fm-help")) s.state = FM_HELP;
+        else if (!strcmp(screen, "fm-general")) { s.state = FM_GENERAL; s.sel = g_fm_sort; }
+        else if (!strcmp(screen, "fm-action")) { s.state = FM_ACTION; s.sel = 0; }
+        else if (!strcmp(screen, "fm-confirm")) { s.state = FM_CONFIRM; s.sel = 0; }
+        else if (!strcmp(screen, "fm-rename")) {
+            s.state = FM_RENAME;
+            snprintf(s.edit, sizeof(s.edit), "%s", s.file);
+            s.edit_len = (int)strlen(s.edit);
+            g_kb_buf = s.edit;
+            g_kb_cap = sizeof(s.edit) - 1;
+            g_kb_len = (size_t)s.edit_len;
+        } else if (!strcmp(screen, "emu-save")) { s.state = FM_SAVE; s.sel = 0; }
+        else if (!strcmp(screen, "emu-wipe")) { s.state = FM_WIPE; s.sel = 0; }
+        else if (!strcmp(screen, "emu-settings")) {
+            emu_cfg_for(&s.store, s.file, &s.cfg, &s.cfg_img);
+            s.state = FM_EMU;
+            s.sel = 0;
+        }
+        fm_render(c, &s);
+        if (s.state == FM_RENAME) render_keyboard(c);
+        g_kb_buf = NULL;
+        fm_free(&s);
+        return;
+    }
+    render_menu(c, 0, timeout);
+}
+
 static void on_signal(int sig)
 {
     (void)sig;
+    if (g_emu_pid > 0) {
+        kill(-g_emu_pid, SIGTERM);
+        kill(g_emu_pid, SIGTERM);
+    }
     if (g_logfd >= 0) {
         const char msg[] = "signal: terminated by signal\n";
         ssize_t r = write(g_logfd, msg, sizeof(msg) - 1);
@@ -2198,7 +3947,9 @@ static void usage(void)
         "  --fb PATH       framebuffer path (default /dev/graphics/fb0)\n"
         "  --vibe PATH     vibrator node (default /sys/class/timed_output/vibrator/enable)\n"
         "  --soft          soft/userspace reboot: force fbdev to become scanout\n"
-        "  --test WxH FILE render one menu frame to a PPM file and exit (host debugging)\n",
+        "  --test WxH FILE render one screen to a PPM file and exit (host debugging)\n"
+        "  --screen NAME   test screen: menu, help, fm-*, emu-*\n"
+        "  --vnc-test FILE connect to 127.0.0.1:5900 and write one frame as PPM\n",
         DEF_TIMEOUT, DEF_ALPINE);
 }
 
@@ -2210,6 +3961,8 @@ int main(int argc, char **argv)
     int have_test = 0;
     int test_w = 1080, test_h = 2340;
     char test_path[256] = "";
+    char vnc_test_path[256] = "";
+    const char *screen = "menu";
 
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--timeout") && i + 1 < argc) timeout = atoi(argv[++i]);
@@ -2217,8 +3970,15 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--alpine") && i + 1 < argc) g_alpine_root = argv[++i];
         else if (!strcmp(argv[i], "--log") && i + 1 < argc) logpath = argv[++i];
         else if (!strcmp(argv[i], "--fb") && i + 1 < argc) fbpath = argv[++i];
+        else if (!strcmp(argv[i], "--fm-root") && i + 1 < argc) g_fm_root = argv[++i];
+        else if (!strcmp(argv[i], "--data-dir") && i + 1 < argc) g_data_dir = argv[++i];
+        else if (!strcmp(argv[i], "--mod-dir") && i + 1 < argc) g_mod_dir = argv[++i];
         else if (!strcmp(argv[i], "--vibe") && i + 1 < argc) g_vibepath = argv[++i];
         else if (!strcmp(argv[i], "--soft")) g_soft = 1;
+        else if (!strcmp(argv[i], "--screen") && i + 1 < argc) screen = argv[++i];
+        else if (!strcmp(argv[i], "--vnc-test") && i + 1 < argc) {
+            snprintf(vnc_test_path, sizeof(vnc_test_path), "%s", argv[++i]);
+        }
         else if (!strcmp(argv[i], "--test") && i + 2 < argc) {
             have_test = 1;
             if (sscanf(argv[++i], "%dx%d", &test_w, &test_h) != 2) { usage(); return EXIT_FATAL; }
@@ -2240,6 +4000,31 @@ int main(int argc, char **argv)
     if (g_soft) bm_log("bootmenu: soft/userspace reboot - taking display from the stopped framework");
     read_sysinfo();
 
+    if (vnc_test_path[0]) {
+        rfb r;
+        if (!rfb_connect(&r)) {
+            fprintf(stderr, "vnc-test: connect failed\n");
+            return 4;
+        }
+        if (!rfb_update(&r)) {
+            fprintf(stderr, "vnc-test: update failed\n");
+            rfb_close(&r);
+            return 5;
+        }
+        g_disp.type = 3;
+        g_disp.w = 1080;
+        g_disp.h = 2340;
+        snprintf(g_disp.test_path, sizeof(g_disp.test_path), "%s", vnc_test_path);
+        canvas c = { g_disp.w, g_disp.h, NULL };
+        c.px = calloc((size_t)c.w * c.h, 4);
+        if (!c.px) return EXIT_FATAL;
+        rfb_draw(&c, &r);
+        disp_commit(&c);
+        free(c.px);
+        rfb_close(&r);
+        return 0;
+    }
+
     if (have_test) {
         g_disp.type = 3;
         g_disp.w = test_w;
@@ -2248,7 +4033,7 @@ int main(int argc, char **argv)
         canvas c = { g_disp.w, g_disp.h, NULL };
         c.px = calloc((size_t)c.w * c.h, 4);
         if (!c.px) { bm_log("oom"); return EXIT_FATAL; }
-        render_menu(&c, 0, timeout);
+        render_test(&c, screen, timeout);
         disp_commit(&c);
         free(c.px);
         bm_log("bootmenu: test mode done");
@@ -2302,15 +4087,20 @@ int main(int argc, char **argv)
         first = 0;
         if (r == MENU_TIMEOUT) {
             bm_log("bootmenu: timeout after %ds - continuing boot", timeout);
+            emu_stop();
             free(c.px);
             return EXIT_TIMEOUT;
         }
         if (r == MENU_ANDROID) {
             bm_log("bootmenu: Android selected - continuing boot");
+            emu_stop();
             free(c.px);
             return EXIT_POWER;
         }
         g_notice = "";
-        alpine_console(&c);
+        if (r == MENU_FILEMANAGER)
+            file_manager(&c);
+        else
+            alpine_console(&c);
     }
 }
