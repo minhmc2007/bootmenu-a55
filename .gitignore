@@ -3,3 +3,5 @@ __pycache__/
 module/logs/
 *.log
 .DS_Store
+module/engine/
+module/bin/aemu_guest

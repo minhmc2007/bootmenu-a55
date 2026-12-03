@@ -57,3 +57,8 @@ Disable or uninstall the module in the root manager. KernelSU safe mode
 
 Build steps and design notes are in the project repository, not on the
 device.
+
+## License
+
+GPL-3.0. The native ARM64 engine in `src/aemu/` is derived from AEmulator,
+also GPL-3.0.

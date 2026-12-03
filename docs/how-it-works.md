@@ -129,6 +129,9 @@ itself needs no system file.
 
 ## Credits
 
+- [AEmulator](https://github.com/uxazu/aemulator, GPL-3.0) - native ARM64
+  guest engine (`module/src/aemu/`), userspace binder, and the guest service
+  protocols used by the in-menu emulator.
 - OneOS (github.com/fahadalijaved/OneOS, Apache-2.0) - reference for
   pre-zygote display work, evdev key scanning, permissive SELinux during
   the menu session, and the vibrator ack.

@@ -28,6 +28,7 @@
 #include <sys/utsname.h>
 #include <sys/wait.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 
@@ -2604,14 +2605,21 @@ static void emu_stop(void)
 
 static int emu_start(const char *file, const emu_cfg *cfg)
 {
-    char log[PATH_MAX], script[PATH_MAX];
+    char work[PATH_MAX], bin[PATH_MAX], log[PATH_MAX], ws[16], hs[16];
     pid_t pid;
 
     if (g_emu_pid > 0) return 1;
-    emu_write_request(file, cfg);
+    guest_path(work, sizeof(work), file);
+    snprintf(bin, sizeof(bin), "%s/bin/aemu_guest", g_mod_dir);
+    if (access(bin, X_OK) != 0) {
+        bm_log("emulator: %s missing", bin);
+        return 0;
+    }
+    mkdir(g_data_dir, 0755);
 
     snprintf(log, sizeof(log), "%s/emulator.log", g_fm_root);
-    snprintf(script, sizeof(script), "%s/emulator.sh", g_mod_dir);
+    snprintf(ws, sizeof(ws), "%d", cfg->w);
+    snprintf(hs, sizeof(hs), "%d", cfg->h);
 
     pid = fork();
     if (pid < 0) {
@@ -2626,7 +2634,8 @@ static int emu_start(const char *file, const emu_cfg *cfg)
             if (fd > 2) close(fd);
         }
         setpgid(0, 0);
-        execl("/system/bin/sh", "sh", script, file, (char *)NULL);
+        execl(bin, "aemu_guest", "--img", file, "--work", work,
+              "--module", g_mod_dir, "--width", ws, "--height", hs, (char *)NULL);
         _exit(127);
     }
     g_emu_pid = pid;
@@ -2927,41 +2936,188 @@ static int touch_state(int *x, int *y, int *down)
 
 enum { EMU_VIEW, EMU_QUICK, EMU_QUICK_SETTINGS };
 
+typedef struct {
+    int fd, w, h;
+    unsigned char *map;
+    uint32_t *px;
+    size_t maplen;
+} guest_fb;
+
+static int guest_read_file(const char *path, char *out, size_t n)
+{
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return 0;
+    ssize_t r = read(fd, out, n - 1);
+    close(fd);
+    if (r <= 0) return 0;
+    out[r] = 0;
+    return 1;
+}
+
+static int guest_status(const char *work, char *root, size_t rn, int *w, int *h)
+{
+    char path[PATH_MAX], buf[1024], *line, *nl;
+    snprintf(path, sizeof(path), "%s/status", work);
+    if (!guest_read_file(path, buf, sizeof(buf))) return 0;
+    root[0] = 0;
+    line = buf;
+    while (line && *line) {
+        nl = strchr(line, '\n');
+        if (nl) *nl = 0;
+        if (!strncmp(line, "ROOT=", 5)) snprintf(root, rn, "%s", line + 5);
+        else if (!strncmp(line, "WIDTH=", 6)) *w = atoi(line + 6);
+        else if (!strncmp(line, "HEIGHT=", 7)) *h = atoi(line + 7);
+        line = nl ? nl + 1 : NULL;
+    }
+    return root[0] != 0;
+}
+
+static int guest_fb_open(guest_fb *g, const char *work, int w, int h)
+{
+    char root[PATH_MAX], path[PATH_MAX];
+    struct stat st;
+
+    memset(g, 0, sizeof(*g));
+    g->fd = -1;
+    if (!guest_status(work, root, sizeof(root), &w, &h)) return 0;
+    if (w < 1 || h < 1) return 0;
+    snprintf(path, sizeof(path), "%s/dev/graphics/fb0", root);
+    g->fd = open(path, O_RDONLY);
+    if (g->fd < 0) return 0;
+    if (fstat(g->fd, &st) < 0 || (size_t)st.st_size < (size_t)w * h * 4) {
+        close(g->fd);
+        g->fd = -1;
+        return 0;
+    }
+    g->maplen = (size_t)w * h * 4;
+    g->map = mmap(NULL, g->maplen, PROT_READ, MAP_SHARED, g->fd, 0);
+    if (g->map == MAP_FAILED) {
+        g->map = NULL;
+        close(g->fd);
+        g->fd = -1;
+        return 0;
+    }
+    g->px = malloc((size_t)w * h * 4);
+    if (!g->px) {
+        munmap(g->map, g->maplen);
+        g->map = NULL;
+        close(g->fd);
+        g->fd = -1;
+        return 0;
+    }
+    g->w = w;
+    g->h = h;
+    bm_log("guest: framebuffer %dx%d at %s", w, h, path);
+    return 1;
+}
+
+static void guest_fb_close(guest_fb *g)
+{
+    if (g->map) munmap(g->map, g->maplen);
+    if (g->px) free(g->px);
+    if (g->fd >= 0) close(g->fd);
+    memset(g, 0, sizeof(*g));
+    g->fd = -1;
+}
+
+/* guest fb0 is RGBA bytes; the canvas and DRM buffer are 0x00RRGGBB */
+static void guest_fb_refresh(guest_fb *g)
+{
+    size_t n = (size_t)g->w * g->h;
+    const uint32_t *src = (const uint32_t *)g->map;
+    for (size_t i = 0; i < n; i++) {
+        uint32_t v = src[i];
+        g->px[i] = ((v & 0xff) << 16) | (v & 0xff00) | ((v >> 16) & 0xff);
+    }
+}
+
+static void guest_rect(const canvas *c, const guest_fb *g, int *dx, int *dy, int *dw, int *dh)
+{
+    if ((long long)c->w * g->h <= (long long)c->h * g->w) {
+        *dw = c->w;
+        *dh = (int)((long long)g->h * *dw / g->w);
+    } else {
+        *dh = c->h;
+        *dw = (int)((long long)g->w * *dh / g->h);
+    }
+    *dx = (c->w - *dw) / 2;
+    *dy = (c->h - *dh) / 2;
+}
+
+static void guest_draw(canvas *c, const guest_fb *g)
+{
+    int dx, dy, dw, dh;
+    guest_rect(c, g, &dx, &dy, &dw, &dh);
+    cnv_rect(c, 0, 0, c->w, c->h, 0x000000);
+    for (int y = 0; y < dh; y++) {
+        int sy = (int)((long long)y * g->h / dh);
+        uint32_t *row = g->px + (size_t)sy * g->w;
+        uint32_t *out = c->px + (size_t)(dy + y) * c->w + dx;
+        for (int x = 0; x < dw; x++)
+            out[x] = row[(int)((long long)x * g->w / dw)];
+    }
+}
+
+static int guest_host_connect(const char *work)
+{
+    char path[PATH_MAX];
+    struct sockaddr_un sa;
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    snprintf(path, sizeof(path), "%s/host.sock", work);
+    memset(&sa, 0, sizeof(sa));
+    sa.sun_family = AF_UNIX;
+    snprintf(sa.sun_path, sizeof(sa.sun_path), "%s", path);
+    if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static void guest_send_touch(int fd, int x, int y, int down)
+{
+    int32_t cmd[3] = { x, y, down };
+    if (fd >= 0) send(fd, cmd, sizeof(cmd), MSG_NOSIGNAL | MSG_DONTWAIT);
+}
+
 static int emu_run(canvas *c, fm_state *s)
 {
-    rfb r;
-    int connected = 0;
-    long long started = now_ms();
+    guest_fb g;
+    const char *file = s->path[0] ? s->path : s->file;
+    char work[PATH_MAX];
+    int host = -1;
+    long long started = now_ms(), last_frame = 0;
     int dirty = 1;
-    int down = 0, last_down = 0, last_x = -1, last_y = -1;
     int vol_up = 0, vol_down = 0, chord = 0;
     long long chord_at = 0;
     int view = EMU_VIEW;
     int qsel = 0;
     int quick_rows = 3;
 
-    memset(&r, 0, sizeof(r));
-    r.fd = -1;
+    memset(&g, 0, sizeof(g));
+    g.fd = -1;
+    guest_path(work, sizeof(work), file);
 
-    while (g_emu_pid > 0 && now_ms() - started < 15000) {
+    while (g_emu_pid > 0 && now_ms() - started < 20000) {
         int st;
         if (waitpid(g_emu_pid, &st, WNOHANG) == g_emu_pid) {
             bm_log("emulator: exited before display (status %d)", WEXITSTATUS(st));
             g_emu_pid = -1;
             break;
         }
-        if (rfb_connect(&r)) { connected = 1; break; }
-        usleep(300000);
+        if (guest_fb_open(&g, work, s->cfg.w, s->cfg.h)) break;
+        usleep(200000);
     }
-    if (!connected) {
+    if (g.fd < 0) {
         if (g_emu_pid <= 0) {
-            bm_log("vnc: emulator exited before exposing a display");
+            bm_log("guest: exited before exposing a framebuffer");
             snprintf(g_notice_buf, sizeof(g_notice_buf),
                      "emulator exited - see emulator.log");
         } else {
-            bm_log("vnc: no server after 15s");
+            bm_log("guest: no framebuffer after 20s");
             snprintf(g_notice_buf, sizeof(g_notice_buf),
-                     "emulator did not expose a display");
+                     "emulator did not expose a framebuffer");
         }
         g_notice = g_notice_buf;
         return 0;
@@ -2976,10 +3132,10 @@ static int emu_run(canvas *c, fm_state *s)
             g_emu_pid = -1;
             break;
         }
-        struct pollfd pfd[2 + MAX_KEYS];
-        int np = 0;
-        pfd[np].fd = r.fd; pfd[np].events = POLLIN; pfd[np].revents = 0; np++;
+        if (host < 0) host = guest_host_connect(work);
 
+        struct pollfd pfd[1 + MAX_KEYS];
+        int np = 0;
         int touch_idx = -1;
         if (g_touch_fd >= 0) {
             touch_idx = np;
@@ -2989,23 +3145,13 @@ static int emu_run(canvas *c, fm_state *s)
             pfd[np].fd = g_kfds[i].fd; pfd[np].events = POLLIN; pfd[np].revents = 0; np++;
         }
 
-        poll(pfd, (nfds_t)np, 30);
+        poll(pfd, (nfds_t)np, 16);
         if (g_disp.type == 2) drm_keepalive();
 
-        if (pfd[0].revents & POLLIN) {
-            if (!rfb_update(&r)) {
-                bm_log("vnc: update failed, reconnecting");
-                rfb_close(&r);
-                connected = 0;
-                for (int i = 0; i < 20 && g_emu_pid > 0; i++) {
-                    usleep(300000);
-                    if (rfb_connect(&r)) { connected = 1; break; }
-                }
-                if (!connected) break;
-            } else if (!rfb_request(&r, 1)) {
-                bm_log("vnc: update request failed");
-                break;
-            }
+        long long now = now_ms();
+        if (now - last_frame >= 33) {
+            guest_fb_refresh(&g);
+            last_frame = now;
             if (view == EMU_VIEW) dirty = 1;
         }
 
@@ -3018,15 +3164,10 @@ static int emu_run(canvas *c, fm_state *s)
                 int cy = (ty - g_touch_ymin) * c->h / span_y;
                 if (view == EMU_VIEW) {
                     int dw, dh, dx, dy;
-                    if ((long long)c->w * r.h <= (long long)c->h * r.w) {
-                        dw = c->w; dh = (int)((long long)r.h * dw / r.w);
-                    } else {
-                        dh = c->h; dw = (int)((long long)r.w * dh / r.h);
-                    }
-                    dx = (c->w - dw) / 2;
-                    dy = (c->h - dh) / 2;
+                    guest_rect(c, &g, &dx, &dy, &dw, &dh);
                     if (cx >= dx && cx < dx + dw && cy >= dy && cy < dy + dh) {
-                        rfb_pointer(&r, (cx - dx) * r.w / dw, (cy - dy) * r.h / dh, td ? 1 : 0);
+                        guest_send_touch(host, (cx - dx) * g.w / dw,
+                                         (cy - dy) * g.h / dh, td ? 1 : 0);
                     }
                 }
             }
@@ -3071,8 +3212,6 @@ static int emu_run(canvas *c, fm_state *s)
         }
 
         if (view == EMU_QUICK) {
-            struct { int code; int value; } dummy = { 0, 0 };
-            (void)dummy;
             int mv = 0, act = 0;
             for (int i = 0; i < n; i++) {
                 if (ev[i].value != 1) continue;
@@ -3098,7 +3237,7 @@ static int emu_run(canvas *c, fm_state *s)
         }
 
         if ((dirty || view == EMU_QUICK) && g_disp.type) {
-            rfb_draw(c, &r);
+            guest_draw(c, &g);
             if (view == EMU_QUICK) {
                 menu_frame f;
                 int scl = ui_scale(c->w);
@@ -3123,13 +3262,10 @@ static int emu_run(canvas *c, fm_state *s)
             disp_commit(c);
             dirty = 0;
         }
-        (void)last_down;
-        (void)last_x;
-        (void)last_y;
-        (void)down;
     }
 
-    rfb_close(&r);
+    if (host >= 0) close(host);
+    guest_fb_close(&g);
     return 1;
 }
 
@@ -4003,6 +4139,8 @@ int main(int argc, char **argv)
     int test_w = 1080, test_h = 2340;
     char test_path[256] = "";
     char vnc_test_path[256] = "";
+    char guest_fb_path[256] = "", guest_out_path[256] = "";
+    int guest_fb_w = 540, guest_fb_h = 960;
     const char *screen = "menu";
 
     for (int i = 1; i < argc; i++) {
@@ -4019,6 +4157,11 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--screen") && i + 1 < argc) screen = argv[++i];
         else if (!strcmp(argv[i], "--vnc-test") && i + 1 < argc) {
             snprintf(vnc_test_path, sizeof(vnc_test_path), "%s", argv[++i]);
+        }
+        else if (!strcmp(argv[i], "--guest-test") && i + 3 < argc) {
+            if (sscanf(argv[++i], "%dx%d", &guest_fb_w, &guest_fb_h) != 2) { usage(); return EXIT_FATAL; }
+            snprintf(guest_fb_path, sizeof(guest_fb_path), "%s", argv[++i]);
+            snprintf(guest_out_path, sizeof(guest_out_path), "%s", argv[++i]);
         }
         else if (!strcmp(argv[i], "--test") && i + 2 < argc) {
             have_test = 1;
@@ -4040,6 +4183,38 @@ int main(int argc, char **argv)
     bm_log("bootmenu: start (pid %d, uid %d)", (int)getpid(), (int)getuid());
     if (g_soft) bm_log("bootmenu: soft/userspace reboot - taking display from the stopped framework");
     read_sysinfo();
+
+    if (guest_fb_path[0]) {
+        guest_fb g;
+        struct stat st;
+        memset(&g, 0, sizeof(g));
+        g.fd = open(guest_fb_path, O_RDONLY);
+        if (g.fd < 0) { fprintf(stderr, "guest-test: %s\n", strerror(errno)); return 4; }
+        if (fstat(g.fd, &st) < 0 || (size_t)st.st_size < (size_t)guest_fb_w * guest_fb_h * 4) {
+            fprintf(stderr, "guest-test: short file\n");
+            return 5;
+        }
+        g.w = guest_fb_w;
+        g.h = guest_fb_h;
+        g.maplen = (size_t)g.w * g.h * 4;
+        g.map = mmap(NULL, g.maplen, PROT_READ, MAP_SHARED, g.fd, 0);
+        if (g.map == MAP_FAILED) { fprintf(stderr, "guest-test: mmap\n"); return 6; }
+        g.px = malloc(g.maplen);
+        if (!g.px) return EXIT_FATAL;
+        guest_fb_refresh(&g);
+        g_disp.type = 3;
+        g_disp.w = 1080;
+        g_disp.h = 2340;
+        snprintf(g_disp.test_path, sizeof(g_disp.test_path), "%s", guest_out_path);
+        canvas c = { g_disp.w, g_disp.h, NULL };
+        c.px = calloc((size_t)c.w * c.h, 4);
+        if (!c.px) return EXIT_FATAL;
+        guest_draw(&c, &g);
+        disp_commit(&c);
+        free(c.px);
+        guest_fb_close(&g);
+        return 0;
+    }
 
     if (vnc_test_path[0]) {
         rfb r;

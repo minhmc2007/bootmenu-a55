@@ -65,3 +65,9 @@ building.
 ## Credits
 
 See [docs/how-it-works.md](docs/how-it-works.md#credits).
+
+## License
+
+GPL-3.0. See [LICENSE](LICENSE). The native ARM64 engine under
+`module/src/aemu/` is derived from
+[AEmulator](https://github.com/uxazu/aemulator), also GPL-3.0.
