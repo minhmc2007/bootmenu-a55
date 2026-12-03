@@ -317,7 +317,8 @@ static int copy_tree(const char *src, const char *dst)
         } else if (S_ISREG(st.st_mode)) {
             int in = open(sp, O_RDONLY);
             if (in < 0) continue;
-            int out = open(dp, O_WRONLY | O_CREAT | O_TRUNC, st.st_mode & 0111 ? 0755 : 0644);
+            mode_t mode = (st.st_mode & 0111) || strstr(dp, "/bin/") ? 0755 : 0644;
+            int out = open(dp, O_WRONLY | O_CREAT | O_TRUNC, mode);
             if (out >= 0) {
                 char buf[65536];
                 ssize_t n;
@@ -331,7 +332,7 @@ static int copy_tree(const char *src, const char *dst)
                     }
                     if (n > 0) break;
                 }
-                fchmod(out, st.st_mode & 0111 ? 0755 : 0644);
+                fchmod(out, mode);
                 close(out);
             }
             close(in);
@@ -467,17 +468,24 @@ static void read_image_meta(const char *img)
     free(s);
 }
 
+static int usable(const char *p)
+{
+    if (access(p, F_OK) != 0) return -1;
+    if (access(p, X_OK) != 0) chmod(p, 0755);
+    return access(p, X_OK) == 0 ? 0 : -1;
+}
+
 static int find_lib_api(const char *name, int api, char *out, size_t n)
 {
     snprintf(out, n, "%s/engine/%d/%s", g_module, api, name);
-    return access(out, X_OK) == 0 ? 0 : -1;
+    return usable(out);
 }
 
 static int find_lib(const char *name, char *out, size_t n)
 {
     if (find_lib_api(name, g_api, out, n) == 0) return 0;
     snprintf(out, n, "%s/engine/%s", g_module, name);
-    if (access(out, X_OK) == 0) return 0;
+    if (usable(out) == 0) return 0;
     out[0] = 0;
     return -1;
 }
