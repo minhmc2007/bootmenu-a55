@@ -391,10 +391,15 @@ static void read_image_meta(const char *img)
     free(s);
 }
 
+static int find_lib_api(const char *name, int api, char *out, size_t n)
+{
+    snprintf(out, n, "%s/engine/%d/%s", g_module, api, name);
+    return access(out, X_OK) == 0 ? 0 : -1;
+}
+
 static int find_lib(const char *name, char *out, size_t n)
 {
-    snprintf(out, n, "%s/engine/%d/%s", g_module, g_api, name);
-    if (access(out, X_OK) == 0) return 0;
+    if (find_lib_api(name, g_api, out, n) == 0) return 0;
     snprintf(out, n, "%s/engine/%s", g_module, name);
     if (access(out, X_OK) == 0) return 0;
     out[0] = 0;
@@ -404,12 +409,12 @@ static int find_lib(const char *name, char *out, size_t n)
 static int find_engine(void)
 {
     char name[64];
-    snprintf(name, sizeof(name), "libaemu64_%d.so", g_api);
-    if (find_lib(name, g_engine, sizeof(g_engine)) < 0) {
-        logmsg("engine missing: %s", name);
-        return -1;
+    for (int api = g_api; api >= 21; api--) {
+        snprintf(name, sizeof(name), "libaemu64_%d.so", api);
+        if (find_lib_api(name, api, g_engine, sizeof(g_engine)) == 0) return 0;
     }
-    return 0;
+    logmsg("engine missing: libaemu64_%d.so", g_api);
+    return -1;
 }
 
 static void setenvf(char ***env, const char *fmt, ...)
