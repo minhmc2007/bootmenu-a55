@@ -2135,26 +2135,60 @@ static int fm_add(fm_state *s, const fm_entry *e)
     return 1;
 }
 
+static void fm_norm(const char *in, char *out, size_t n)
+{
+    char tmp[PATH_MAX];
+    size_t o = 0;
+    int abs = in[0] == '/';
+
+    snprintf(tmp, sizeof(tmp), "%s", in);
+    if (abs) out[o++] = '/';
+    for (char *p = tmp; *p;) {
+        while (*p == '/') p++;
+        if (!*p) break;
+        char *comp = p;
+        while (*p && *p != '/') p++;
+        if (*p) *p++ = 0;
+        if (!strcmp(comp, ".")) continue;
+        if (!strcmp(comp, "..")) {
+            if (o > (size_t)abs) {
+                while (o > (size_t)abs && out[o - 1] != '/') o--;
+                if (o > (size_t)abs && out[o - 1] == '/') o--;
+            }
+            continue;
+        }
+        size_t l = strlen(comp);
+        if (o > (size_t)abs && out[o - 1] != '/' && o + 1 < n) out[o++] = '/';
+        if (o + l >= n) l = n - o - 1;
+        memcpy(out + o, comp, l);
+        o += l;
+    }
+    if (o == 0) out[o++] = '/';
+    out[o] = 0;
+}
+
 static void fm_load(fm_state *s, const char *path)
 {
     DIR *d;
     struct dirent *de;
+    char clean[PATH_MAX];
 
+    fm_norm(path, clean, sizeof(clean));
     fm_free(s);
-    d = opendir(path);
+    d = opendir(clean);
     if (!d) {
         snprintf(g_notice_buf, sizeof(g_notice_buf), "cannot open %s", path);
         g_notice = g_notice_buf;
         return;
     }
-    snprintf(s->cwd, sizeof(s->cwd), "%s", path);
+    snprintf(s->cwd, sizeof(s->cwd), "%s", clean);
     while ((de = readdir(d))) {
         struct stat st;
         fm_entry e;
         char full[PATH_MAX];
 
         if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
-        snprintf(full, sizeof(full), "%s/%s", path, de->d_name);
+        snprintf(full, sizeof(full), "%s/%s", clean, de->d_name);
         if (lstat(full, &st) < 0) continue;
         memset(&e, 0, sizeof(e));
         snprintf(e.name, sizeof(e.name), "%s", de->d_name);
