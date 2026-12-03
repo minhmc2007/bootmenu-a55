@@ -2661,16 +2661,23 @@ static int rm_tree(const char *path)
 
 static void guest_path(char *out, size_t n, const char *file)
 {
-    char safe[256];
-    size_t k = 0;
-
-    for (size_t i = 0; file[i] && k + 1 < sizeof(safe); i++) {
-        char ch = file[i];
-        if (ch == '/' || ch == '\\' || ch == ' ') ch = '_';
-        safe[k++] = ch;
+    /* The work dir holds unix sockets, and sun_path is 108 bytes: the full
+     * file path does not fit. Keep a short stem plus a stable hash. */
+    const char *base = strrchr(file, '/');
+    base = base ? base + 1 : file;
+    unsigned h = 2166136261u;
+    for (const char *p = file; *p; p++) {
+        h ^= (unsigned char)*p;
+        h *= 16777619u;
     }
-    safe[k] = 0;
-    snprintf(out, n, "%s/guests/%s", g_data_dir, safe);
+    char stem[25];
+    size_t k = 0;
+    for (const char *p = base; *p && k + 1 < sizeof(stem); p++) {
+        unsigned char ch = (unsigned char)*p;
+        stem[k++] = (isalnum(ch) || ch == '-' || ch == '_' || ch == '.') ? (char)ch : '_';
+    }
+    stem[k] = 0;
+    snprintf(out, n, "%s/guests/%s-%08x", g_data_dir, stem, h);
 }
 
 static void emu_write_request(const char *file, const emu_cfg *cfg)

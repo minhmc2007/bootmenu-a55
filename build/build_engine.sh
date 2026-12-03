@@ -29,3 +29,9 @@ done
 "$CC" -O2 -static -o "$OUT/libbinderd64.so" "$SRC/binderd.c"
 aarch64-linux-gnu-strip -s "$OUT/libbinderd64.so" 2>/dev/null || true
 echo "engine: $OUT/libbinderd64.so"
+
+rm -rf "$OUT/gl"
+if [ -d "$SRC/gl" ]; then
+    cp -a "$SRC/gl" "$OUT/gl"
+    echo "engine: $OUT/gl"
+fi

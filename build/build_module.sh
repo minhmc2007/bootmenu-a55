@@ -43,7 +43,7 @@ test -f engine/libbinderd64.so && ls engine/*/libaemu64_*.so >/dev/null && echo 
 test -f LICENSE && echo "OK: GPL-3.0 license included"
 test -f alpine/*.tar.gz && tar -tzf alpine/*.tar.gz | grep -qx './bin/sh' && echo "OK: alpine minirootfs payload"
 grep -q "id=oneui9_bootmenu" module.prop && echo "OK: module id"
-grep -rEq "TODO|FIXME|XXX" module.prop config *.sh src 2>/dev/null && echo "FAIL: leftovers found" || echo "OK: no leftover placeholders"
+grep -rEqI "TODO|FIXME|XXX" module.prop config *.sh src 2>/dev/null && echo "FAIL: leftovers found" || echo "OK: no leftover placeholders"
 
 echo "=== zip entry permissions (scripts must be 755) ==="
 unzip -Z -l "$ZIP" | grep -E "\.sh|bin/bootmenu"

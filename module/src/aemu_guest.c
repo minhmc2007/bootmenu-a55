@@ -21,6 +21,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
@@ -59,11 +60,12 @@ static int g_w = 540, g_h = 960, g_api = 28;
 static int g_system_image;
 static int g_lower_mounted, g_system_mounted, g_vendor_mounted, g_root_mounted;
 static int g_upperfs_mounted, g_data_bound;
+static int g_lock_fd = -1;
 static int g_w_set, g_h_set, g_api_set;
 static int g_fb = -1;
 static size_t g_fb_page;
 static prop_area *g_props;
-static int g_prop_listen = -1, g_input_listen = -1, g_host_listen = -1;
+static int g_prop_listen = -1, g_input_listen = -1, g_host_listen = -1, g_log_fd = -1;
 static int g_guest_fd[MAX_CONN], g_nguest;
 static int g_host_fd = -1;
 static service g_svc[MAX_SVC];
@@ -74,6 +76,7 @@ static volatile sig_atomic_t g_quit;
 static void write_status(const char *state);
 static int safe_work_path(const char *p);
 static void release_stale(void);
+static int lock_instance(void);
 
 static void logmsg(const char *fmt, ...)
 {
@@ -354,6 +357,23 @@ static int copy_tree(const char *src, const char *dst)
     return 0;
 }
 
+/* A system-as-root image often ships an empty vendor. Only then do we add
+ * the engine's graphics HALs; a real vendor keeps its own. */
+static int vendor_has_graphics(void)
+{
+    char p[PATH_MAX];
+    snprintf(p, sizeof(p), "%s/vendor/bin/hw", g_root);
+    DIR *d = opendir(p);
+    if (!d) return 0;
+    int hit = 0;
+    struct dirent *de;
+    while ((de = readdir(d))) {
+        if (!strncmp(de->d_name, "android.hardware.graphics", 25)) { hit = 1; break; }
+    }
+    closedir(d);
+    return hit;
+}
+
 static void install_hal_assets(void)
 {
     char dir[PATH_MAX];
@@ -373,6 +393,26 @@ static void install_hal_assets(void)
     copy_tree(dir, g_root);
 }
 
+/* 64-bit programs draw with SwiftShader, the same build for every release. */
+static void install_gl_assets(void)
+{
+    char dir[PATH_MAX], check[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s", g_engine);
+    char *slash = strrchr(dir, '/');
+    if (!slash) return;
+    *slash = 0;
+    slash = strrchr(dir, '/');
+    if (!slash) return;
+    *slash = 0;
+    snprintf(slash, (size_t)(sizeof(dir) - (size_t)(slash - dir)), "/gl");
+    struct stat st;
+    if (stat(dir, &st) < 0 || !S_ISDIR(st.st_mode)) return;
+    snprintf(check, sizeof(check), "%s/vendor/lib64/egl/libEGL_swiftshader.so", g_root);
+    if (access(check, F_OK) == 0) return;
+    logmsg("SwiftShader: %s", dir);
+    copy_tree(dir, g_root);
+}
+
 static int prepare_root(const char *img)
 {
     char meta[PATH_MAX], root[PATH_MAX];
@@ -382,6 +422,8 @@ static int prepare_root(const char *img)
     if (stat(meta, &st) == 0 && stat(root, &st) == 0 && S_ISDIR(st.st_mode)) {
         snprintf(g_root, sizeof(g_root), "%s", root);
         if (!g_work[0]) snprintf(g_work, sizeof(g_work), "%s/run", img);
+        mkdir_p(g_work);
+        if (lock_instance() < 0) return -1;
         return 0;
     }
     if (stat(img, &st) < 0 || !S_ISREG(st.st_mode)) {
@@ -393,6 +435,8 @@ static int prepare_root(const char *img)
         logmsg("unsafe work dir: %s", g_work);
         return -1;
     }
+    mkdir_p(g_work);
+    if (lock_instance() < 0) return -1;
     release_stale();
     snprintf(g_root, sizeof(g_root), "%s/root", g_work);
     /* /data is f2fs with the casefold feature: every dentry carries
@@ -477,6 +521,24 @@ static int prepare_root(const char *img)
         snprintf(p, sizeof(p), "%s/%s", g_root, dirs[i]);
         mkdir_p(p);
     }
+    const char *sub[] = { "data/dalvik-cache/arm64", "data/dalvik-cache/arm",
+                          "data/misc/keystore", "data/system" };
+    for (unsigned i = 0; i < sizeof(sub) / sizeof(sub[0]); i++) {
+        char p[PATH_MAX];
+        snprintf(p, sizeof(p), "%s/%s", g_root, sub[i]);
+        mkdir_p(p);
+    }
+    const char *logs[] = { "main", "system", "radio", "events", "crash" };
+    for (unsigned i = 0; i < sizeof(logs) / sizeof(logs[0]); i++) {
+        char p[PATH_MAX];
+        snprintf(p, sizeof(p), "%s/dev/log/%s", g_root, logs[i]);
+        int fd = open(p, O_WRONLY | O_CREAT, 0644);
+        if (fd >= 0) close(fd);
+    }
+    char bp[PATH_MAX];
+    snprintf(bp, sizeof(bp), "%s/dev/binder", g_root);
+    struct stat bs;
+    if (lstat(bp, &bs) < 0) mkdir(bp, 0755);
     return 0;
 }
 
@@ -598,10 +660,28 @@ static char **build_env(service *s)
     return e;
 }
 
+static int guest_is32(const char *prog)
+{
+    if (!prog || prog[0] != '/') return 0;
+    char p[PATH_MAX];
+    snprintf(p, sizeof(p), "%s%s", g_root, prog);
+    int fd = open(p, O_RDONLY);
+    if (fd < 0) return 0;
+    unsigned char h[20];
+    ssize_t n = read(fd, h, sizeof(h));
+    close(fd);
+    if (n < 20 || memcmp(h, "\177ELF", 4)) return 0;
+    return h[4] == 1;   /* ELFCLASS32 */
+}
+
 static int spawn(service *s)
 {
     char logp[PATH_MAX];
     if (!g_engine[0] || !s->argc) return -1;
+    if (guest_is32(s->argv[0])) {
+        logmsg("skipping %s: 32-bit program (no translator)", s->name);
+        return -1;
+    }
     pid_t pid = fork();
     if (pid < 0) { logmsg("fork %s: %s", s->name, strerror(errno)); return -1; }
     if (pid == 0) {
@@ -866,6 +946,10 @@ static void build_default_services(void)
         svc_arg(s, "/system/bin/vndservicemanager");
         svc_arg(s, "/dev/vndbinder");
     }
+    if (file_ok("vendor/bin/hw/android.hardware.configstore@1.0-service")) {
+        s = svc_new("configstore", 1000, 1000, 300);
+        svc_arg(s, "/vendor/bin/hw/android.hardware.configstore@1.0-service");
+    }
     if (file_ok("vendor/bin/hw/android.hardware.graphics.allocator-service.aemu"))
         svc_simple("allocator", "/vendor/bin/hw/android.hardware.graphics.allocator-service.aemu", 0, 0, 400);
     else if (file_ok("vendor/bin/hw/android.hardware.graphics.allocator@2.0-service"))
@@ -874,6 +958,10 @@ static void build_default_services(void)
         svc_simple("composer", "/vendor/bin/hw/android.hardware.graphics.composer@2.1-service", 0, 0, 700);
     if (g_api >= 14 && file_ok("system/bin/surfaceflinger"))
         svc_simple("surfaceflinger", "/system/bin/surfaceflinger", 0, 0, 2000);
+    if (file_ok("system/bin/bootanimation")) {
+        s = svc_new("bootanim", 1003, 1003, 1500);
+        svc_arg(s, "/system/bin/bootanimation");
+    }
     if (file_ok("system/bin/healthd"))
         svc_simple("healthd", "/system/bin/healthd", 0, 0, 500);
     if (file_ok("system/bin/keystore")) {
@@ -916,6 +1004,69 @@ static void build_default_services(void)
     }
 }
 
+static void reap(void)
+{
+    int st;
+    pid_t p;
+    while ((p = waitpid(-1, &st, WNOHANG)) > 0) {
+        const char *n = "?";
+        for (int i = 0; i < g_nsvc; i++) if (g_svc[i].pid == p) { n = g_svc[i].name; break; }
+        for (int i = 0; i < 3; i++) if (g_daemon[i] == p) {
+            n = i == 0 ? "binderd" : i == 1 ? "hwbinderd" : "vndbinderd";
+            break;
+        }
+        if (WIFSIGNALED(st)) logmsg("%s (pid %d) died: signal %d", n, (int)p, WTERMSIG(st));
+        else if (WIFEXITED(st) && WEXITSTATUS(st)) logmsg("%s (pid %d) exited: %d", n, (int)p, WEXITSTATUS(st));
+    }
+}
+
+/* liblog sends every record to /dev/socket/logdw; without a receiver the
+ * guest's own logs are lost. Keep them where adb.log and GuestLog read. */
+static void start_logd(void)
+{
+    char p[PATH_MAX];
+    snprintf(p, sizeof(p), "%s/dev/socket/logdw", g_root);
+    unlink(p);
+    int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) { logmsg("logd socket: %s", strerror(errno)); return; }
+    struct sockaddr_un sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sun_family = AF_UNIX;
+    snprintf(sa.sun_path, sizeof(sa.sun_path), "%s", p);
+    if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
+        logmsg("logd bind: %s", strerror(errno));
+        close(fd);
+        return;
+    }
+    g_log_fd = fd;
+}
+
+static void drain_logd(void)
+{
+    char buf[5 * 1024 + 64];
+    for (;;) {
+        ssize_t n = recv(g_log_fd, buf, sizeof(buf), MSG_DONTWAIT);
+        if (n <= 0) break;
+        if (n <= 12) continue;
+        int id = (unsigned char)buf[0];
+        const char *name = id == 0 ? "main" : id == 1 ? "radio" : id == 3 ? "system" :
+                           id == 4 ? "main" : NULL;
+        if (!name) continue;
+        char p[PATH_MAX];
+        snprintf(p, sizeof(p), "%s/dev/log/%s", g_root, name);
+        int fd = open(p, O_WRONLY | O_CREAT | O_APPEND, 0644);
+        if (fd < 0) continue;
+        ssize_t w = write(fd, buf + 11, (size_t)n - 11);
+        (void)w;
+        if (buf[n - 1] != 0) {
+            char z = 0;
+            ssize_t k = write(fd, &z, 1);
+            (void)k;
+        }
+        close(fd);
+    }
+}
+
 static void start_all(void)
 {
     int n = parse_image_services();
@@ -954,6 +1105,26 @@ static void start_binder(void)
         g_daemon[i] = pid;
         logmsg("binderd %s pid %d", socks[i], (int)pid);
     }
+    for (int i = 0; i < n; i++) {
+        char path[PATH_MAX];
+        snprintf(path, sizeof(path), "%s/%s", g_work, socks[i]);
+        for (int t = 0; t < 150; t++) {
+            struct stat st;
+            if (stat(path, &st) == 0) break;
+            usleep(20000);
+        }
+    }
+}
+
+static void on_prop_set(const char *name, const char *value)
+{
+    if (strcmp(name, "service.bootanim.exit") || !value || value[0] != '1') return;
+    for (int i = 0; i < g_nsvc; i++) {
+        if (strcmp(g_svc[i].name, "bootanim") || g_svc[i].pid <= 0) continue;
+        kill(g_svc[i].pid, SIGTERM);
+        g_svc[i].pid = 0;
+        logmsg("boot animation finished");
+    }
 }
 
 static void serve_prop_client(int fd)
@@ -975,6 +1146,7 @@ static void serve_prop_client(int fd)
         if (recv(fd, value, (size_t)len, MSG_WAITALL) != len) return;
         value[len] = 0;
         int ok = pa_put(g_props, name, value);
+        on_prop_set(name, value);
         int32_t r = ok ? 0 : -1;
         send(fd, &r, 4, 0);
         return;
@@ -984,7 +1156,7 @@ static void serve_prop_client(int fd)
     char name[32], value[92];
     memcpy(name, body, 32); name[31] = 0;
     memcpy(value, body + 32, 92); value[91] = 0;
-    if (cmd == 1) pa_put(g_props, name, value);
+    if (cmd == 1) { pa_put(g_props, name, value); on_prop_set(name, value); }
 }
 
 static void start_prop_service(void)
@@ -1110,6 +1282,25 @@ static int safe_work_path(const char *p)
     return 1;
 }
 
+/* One guest per work dir. A second start must not share the fb or the root. */
+static int lock_instance(void)
+{
+    char p[PATH_MAX];
+    snprintf(p, sizeof(p), "%s/lock", g_work);
+    g_lock_fd = open(p, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (g_lock_fd < 0) {
+        logmsg("lock %s: %s", p, strerror(errno));
+        return 0;
+    }
+    if (flock(g_lock_fd, LOCK_EX | LOCK_NB) < 0) {
+        logmsg("another instance is already running for this image");
+        close(g_lock_fd);
+        g_lock_fd = -1;
+        return -1;
+    }
+    return 0;
+}
+
 /* Drop layers left behind by a previous run that was killed before cleanup. */
 static void release_stale(void)
 {
@@ -1172,6 +1363,13 @@ static void cleanup(void)
     usleep(300000);
     for (int i = 0; i < g_nsvc; i++) if (g_svc[i].pid > 0) kill(g_svc[i].pid, SIGKILL);
     for (int i = 0; i < 3; i++) if (g_daemon[i] > 0) kill(g_daemon[i], SIGKILL);
+    if (g_log_fd >= 0) {
+        char p[PATH_MAX];
+        snprintf(p, sizeof(p), "%s/dev/socket/logdw", g_root);
+        unlink(p);
+        close(g_log_fd);
+        g_log_fd = -1;
+    }
     release_mounts();
     if (g_props) pa_close(g_props);
     write_status("STOPPED");
@@ -1233,9 +1431,9 @@ int main(int argc, char **argv)
         snprintf(base, sizeof(base), "%s/props.base", dirname(strdup(img)));
     }
     prepare_props(base[0] ? base : NULL);
-    if (!setup_fb()) return 1;
-    if (find_engine() < 0) return 1;
-    if (g_system_image) install_hal_assets();
+    if (!setup_fb()) { release_mounts(); return 1; }
+    if (find_engine() < 0) { release_mounts(); return 1; }
+    if (g_system_image || !vendor_has_graphics()) { install_hal_assets(); install_gl_assets(); }
     write_status("PREPARED");
     if (inspect) {
         printf("root=%s\nwork=%s\napi=%d\nsize=%dx%d\nengine=%s\n",
@@ -1261,17 +1459,19 @@ int main(int argc, char **argv)
     signal(SIGPIPE, SIG_IGN);
     start_binder();
     start_prop_service();
+    start_logd();
     start_input();
     start_all();
     logmsg("guest started, root=%s api=%d %dx%d", g_root, g_api, g_w, g_h);
 
     while (!g_quit) {
-        struct pollfd pfd[3 + MAX_CONN];
+        struct pollfd pfd[4 + MAX_CONN];
         int np = 0;
-        int pi = -1, ii = -1, hi = -1;
+        int pi = -1, ii = -1, hi = -1, li = -1;
         if (g_prop_listen >= 0) { pi = np; pfd[np].fd = g_prop_listen; pfd[np].events = POLLIN; np++; }
         if (g_input_listen >= 0) { ii = np; pfd[np].fd = g_input_listen; pfd[np].events = POLLIN; np++; }
         if (g_host_listen >= 0) { hi = np; pfd[np].fd = g_host_listen; pfd[np].events = POLLIN; np++; }
+        if (g_log_fd >= 0) { li = np; pfd[np].fd = g_log_fd; pfd[np].events = POLLIN; np++; }
         for (int i = 0; i < g_nguest; i++) { pfd[np].fd = g_guest_fd[i]; pfd[np].events = 0; np++; }
         int n = poll(pfd, (nfds_t)np, 200);
         if (n < 0 && errno != EINTR) break;
@@ -1287,14 +1487,14 @@ int main(int argc, char **argv)
             g_host_fd = accept(g_host_listen, NULL, NULL);
             logmsg("host control connected");
         }
+        if (li >= 0 && (pfd[li].revents & POLLIN)) drain_logd();
         if (g_host_fd >= 0) {
             int32_t cmd[3];
             ssize_t r = recv(g_host_fd, cmd, sizeof(cmd), MSG_DONTWAIT);
             if (r == (ssize_t)sizeof(cmd)) handle_touch(cmd[0], cmd[1], cmd[2]);
             else if (r == 0) { close(g_host_fd); g_host_fd = -1; }
         }
-        int st;
-        while (waitpid(-1, &st, WNOHANG) > 0) {}
+        reap();
     }
     cleanup();
     return 0;
