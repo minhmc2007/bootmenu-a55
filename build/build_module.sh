@@ -15,7 +15,7 @@ chmod 755 post-fs-data.sh emulated-soft-reboot.sh service.sh boot-completed.sh a
 chmod 755 bin/bootmenu bin/aemu_guest bin qemu/qemu-system-aarch64 qemu
 chmod 755 engine engine/* 2>/dev/null || true
 chmod 755 engine/*/*.so engine/*.so
-chmod 644 module.prop config README.md system/etc/bootmenu/README.txt src/bootmenu.c src/font.h alpine/*.tar.gz
+chmod 644 module.prop config README.md LICENSE system/etc/bootmenu/README.txt src/bootmenu.c src/font.h alpine/*.tar.gz
 chmod 755 alpine
 chmod 755 .
 
