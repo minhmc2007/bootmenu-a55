@@ -23,6 +23,7 @@
 #include <sys/mount.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/types.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -221,30 +222,54 @@ static int setup_fb(void)
     return 1;
 }
 
+static int fs_at(int fd, off_t off)
+{
+    unsigned char b[2048];
+    if (pread(fd, b, sizeof(b), off) != (ssize_t)sizeof(b)) return 0;
+    if (b[1080] == 0x53 && b[1081] == 0xef) return 1;
+    uint32_t m;
+    memcpy(&m, b + 1024, 4);
+    return m == 0xE2E1F5E0;
+}
+
 static int find_partition_offset(const char *img)
 {
     unsigned char b[4096];
     int fd = open(img, O_RDONLY);
     if (fd < 0) return -1;
-    ssize_t n = read(fd, b, sizeof(b));
-    close(fd);
-    if (n < 2048) return -1;
-    if (b[1080] == 0x53 && b[1081] == 0xef) return 0;
-    if (b[0] == 'A' && b[1] == 'N' && b[2] == 'D' && b[3] == 'R') {
-        uint32_t blk;
-        memcpy(&blk, b + 4, 4);
-        if (blk >= 512 && blk <= 4096) {
-            fd = open(img, O_RDONLY);
-            if (fd < 0) return -1;
-            lseek(fd, (off_t)blk * 2048, SEEK_SET);
-            n = read(fd, b, sizeof(b));
-            close(fd);
-            if (n >= 2048 && b[1080] == 0x53 && b[1081] == 0xef) return (int)((off_t)blk * 2048);
+    ssize_t n = pread(fd, b, sizeof(b), 0);
+    if (n < 2048) { close(fd); return -1; }
+    if (fs_at(fd, 0)) { close(fd); return 0; }
+
+    int hit = -1;
+    if (!memcmp(b + 512, "EFI PART", 8) && n >= 2048) {
+        uint64_t ent_lba, first;
+        uint32_t count;
+        memcpy(&ent_lba, b + 512 + 72, 8);
+        memcpy(&count, b + 512 + 80, 4);
+        if (count > 128) count = 128;
+        for (uint32_t i = 0; i < count && hit < 0; i++) {
+            unsigned char e[128];
+            if (pread(fd, e, sizeof(e), (off_t)(ent_lba * 512 + (uint64_t)i * 128)) != (ssize_t)sizeof(e)) break;
+            int zero = 1;
+            for (int k = 0; k < 16; k++) if (e[k]) { zero = 0; break; }
+            if (zero) continue;
+            memcpy(&first, e + 32, 8);
+            if (fs_at(fd, (off_t)(first * 512))) hit = (int)(first * 512);
         }
     }
-    return -1;
+    if (hit < 0 && b[510] == 0x55 && b[511] == 0xaa) {
+        for (int i = 0; i < 4 && hit < 0; i++) {
+            unsigned char *e = b + 446 + i * 16;
+            if (!e[4]) continue;
+            uint32_t lba;
+            memcpy(&lba, e + 8, 4);
+            if (lba && fs_at(fd, (off_t)lba * 512)) hit = (int)((off_t)lba * 512);
+        }
+    }
+    close(fd);
+    return hit;
 }
-
 static int loop_mount(const char *img, int offset, const char *target)
 {
     int ctl = open("/dev/loop-control", O_RDWR);
@@ -255,12 +280,15 @@ static int loop_mount(const char *img, int offset, const char *target)
     char dev[64];
     snprintf(dev, sizeof(dev), "/dev/loop%d", num);
     int lfd = open(dev, O_RDWR);
+    if (lfd < 0 && mknod(dev, S_IFBLK | 0600, makedev(7, num)) == 0)
+        lfd = open(dev, O_RDWR);
     int ifd = open(img, O_RDONLY);
     if (lfd < 0 || ifd < 0) { logmsg("loop open %s/%s: %s", dev, img, strerror(errno)); if (lfd >= 0) close(lfd); if (ifd >= 0) close(ifd); return -1; }
     if (ioctl(lfd, LOOP_SET_FD, ifd) < 0) { logmsg("LOOP_SET_FD: %s", strerror(errno)); close(lfd); close(ifd); return -1; }
     struct loop_info64 li;
     memset(&li, 0, sizeof(li));
     li.lo_offset = (uint64_t)offset;
+    li.lo_flags = LO_FLAGS_AUTOCLEAR;
     ioctl(lfd, LOOP_SET_STATUS64, &li);
     close(ifd);
     int rc = mount(dev, target, "ext4", MS_RDONLY, NULL);
@@ -286,6 +314,7 @@ static int prepare_root(const char *img)
         return -1;
     }
     if (!g_work[0]) snprintf(g_work, sizeof(g_work), "/data/local/bootmenu/aemu");
+    snprintf(g_root, sizeof(g_root), "%s/root", g_work);
     char lower[PATH_MAX], upper[PATH_MAX], wdir[PATH_MAX];
     snprintf(lower, sizeof(lower), "%s/lower", g_work);
     snprintf(upper, sizeof(upper), "%s/upper", g_work);
@@ -296,7 +325,28 @@ static int prepare_root(const char *img)
     if (loop_mount(img, off, lower) < 0) return -1;
     char opts[PATH_MAX * 3];
     snprintf(opts, sizeof(opts), "lowerdir=%s,upperdir=%s,workdir=%s", lower, upper, wdir);
-    if (mount("overlay", g_root, "overlay", 0, opts) < 0) {
+    char sp[PATH_MAX];
+    snprintf(sp, sizeof(sp), "%s/system/build.prop", lower);
+    struct stat ss;
+    int system_only = stat(sp, &ss) != 0;
+    if (system_only) {
+        char sysdir[PATH_MAX];
+        snprintf(sysdir, sizeof(sysdir), "%s/system", g_root);
+        mkdir_p(sysdir);
+        if (mount("overlay", sysdir, "overlay", 0, opts) < 0) {
+            logmsg("overlay mount on system: %s", strerror(errno));
+            return -1;
+        }
+        const char *ext[] = { "vendor", "odm", "product", "system_ext" };
+        for (unsigned i = 0; i < sizeof(ext) / sizeof(ext[0]); i++) {
+            char host[64], guest[PATH_MAX];
+            snprintf(host, sizeof(host), "/%s", ext[i]);
+            snprintf(guest, sizeof(guest), "%s/%s", g_root, ext[i]);
+            struct stat es;
+            if (stat(host, &es) == 0 && S_ISDIR(es.st_mode) && lstat(guest, &ss) != 0)
+                symlink(host, guest);
+        }
+    } else if (mount("overlay", g_root, "overlay", 0, opts) < 0) {
         logmsg("overlay mount: %s", strerror(errno));
         return -1;
     }
