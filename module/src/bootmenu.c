@@ -2944,12 +2944,25 @@ static int emu_run(canvas *c, fm_state *s)
     r.fd = -1;
 
     while (g_emu_pid > 0 && now_ms() - started < 15000) {
+        int st;
+        if (waitpid(g_emu_pid, &st, WNOHANG) == g_emu_pid) {
+            bm_log("emulator: exited before display (status %d)", WEXITSTATUS(st));
+            g_emu_pid = -1;
+            break;
+        }
         if (rfb_connect(&r)) { connected = 1; break; }
         usleep(300000);
     }
     if (!connected) {
-        bm_log("vnc: no server after 15s");
-        snprintf(g_notice_buf, sizeof(g_notice_buf), "emulator did not expose a display");
+        if (g_emu_pid <= 0) {
+            bm_log("vnc: emulator exited before exposing a display");
+            snprintf(g_notice_buf, sizeof(g_notice_buf),
+                     "emulator exited - see emulator.log");
+        } else {
+            bm_log("vnc: no server after 15s");
+            snprintf(g_notice_buf, sizeof(g_notice_buf),
+                     "emulator did not expose a display");
+        }
         g_notice = g_notice_buf;
         return 0;
     }

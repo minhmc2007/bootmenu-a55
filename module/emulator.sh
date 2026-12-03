@@ -43,8 +43,11 @@ log "emulator: ${WIDTH}x${HEIGHT} nav3=$NAV3 audio=$AUDIO touch=$TOUCH"
 log "emulator: guest dir $GUEST"
 log "emulator: vnc 127.0.0.1:5900"
 if [ ! -f "$IMAGE.kernel" ]; then
-    log "emulator: $IMAGE.kernel missing - a raw disk image alone has no bootable kernel"
+    log "emulator: missing $IMAGE.kernel - QEMU virt cannot boot a raw image"
+    log "emulator: provide <image>.kernel, optional .ramdisk/.dtb/.cmdline"
+    exit 2
 fi
+[ -f "$IMAGE.ramdisk" ] || log "emulator: no $IMAGE.ramdisk (guest may not reach userspace)"
 
 set -- -M virt -cpu max -m 2048 -smp 4
 set -- "$@" -drive "file=$IMAGE,format=raw,if=virtio"
