@@ -22,6 +22,8 @@
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
+#include <sys/ptrace.h>
+#include <sys/uio.h>
 #include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -1036,9 +1038,95 @@ static void read_proc_line(const char *path, char *out, size_t n)
     for (char *p = out; *p; p++) if (*p == '\n') { *p = 0; break; }
 }
 
+/* The spinning processes are always in userspace, so /proc/<pid>/syscall
+ * only ever says "running". Stop each thread for a moment and read its pc. */
+struct arm_regs { unsigned long regs[31], sp, pc, pstate; };
+
+static int maps_resolve(pid_t pid, unsigned long pc, char *out, size_t n)
+{
+    char mp[64];
+    snprintf(mp, sizeof(mp), "/proc/%d/maps", (int)pid);
+    int fd = open(mp, O_RDONLY);
+    if (fd < 0) return 0;
+    static char maps[262144];
+    ssize_t len = read(fd, maps, sizeof(maps) - 1);
+    close(fd);
+    if (len <= 0) return 0;
+    maps[len] = 0;
+    char *line = maps;
+    while (line && *line) {
+        char *e = strchr(line, '\n');
+        if (e) *e = 0;
+        unsigned long lo = 0, hi = 0, off = 0;
+        char perms[8];
+        if (sscanf(line, "%lx-%lx %7s %lx", &lo, &hi, perms, &off) == 4 && pc >= lo && pc < hi) {
+            char *path = strchr(line, '/');
+            snprintf(out, n, "%s+0x%lx", path ? path : "[anon]", pc - lo + off);
+            return 1;
+        }
+        line = e ? e + 1 : NULL;
+    }
+    return 0;
+}
+
+static void sample_threads(pid_t pid, FILE *f)
+{
+    char tp[64];
+    snprintf(tp, sizeof(tp), "/proc/%d/task", (int)pid);
+    DIR *d = opendir(tp);
+    if (!d) return;
+    struct dirent *de;
+    while ((de = readdir(d))) {
+        if (de->d_name[0] == '.') continue;
+        pid_t tid = (pid_t)atoi(de->d_name);
+        if (ptrace(PTRACE_ATTACH, tid, NULL, NULL) < 0) {
+            fprintf(f, "  tid=%-6d attach: %s\n", (int)tid, strerror(errno));
+            continue;
+        }
+        int st;
+        waitpid(tid, &st, __WALL);
+        struct arm_regs r;
+        struct iovec io = { &r, sizeof(r) };
+        if (ptrace(PTRACE_GETREGSET, tid, (void *)1 /*NT_PRSTATUS*/, &io) == 0) {
+            char where[320];
+            if (!maps_resolve(pid, r.pc, where, sizeof(where)))
+                snprintf(where, sizeof(where), "?");
+            fprintf(f, "  tid=%-6d pc=%s\n", (int)tid, where);
+        }
+        ptrace(PTRACE_DETACH, tid, NULL, NULL);
+    }
+    closedir(d);
+}
+
+static void diag_one(FILE *f, const char *name, pid_t pid)
+{
+    char p[PATH_MAX], buf[512];
+    snprintf(p, sizeof(p), "/proc/%d/stat", (int)pid);
+    read_proc_line(p, buf, sizeof(buf));
+    char st = '?';
+    char *q = strrchr(buf, ')');
+    if (q && q[1] == ' ' && q[2]) st = q[2];
+    char wch[128];
+    snprintf(p, sizeof(p), "/proc/%d/wchan", (int)pid);
+    read_proc_line(p, wch, sizeof(wch));
+    char sc[256];
+    snprintf(p, sizeof(p), "/proc/%d/syscall", (int)pid);
+    read_proc_line(p, sc, sizeof(sc));
+    unsigned long utime = 0, stime = 0;
+    if (q) {
+        unsigned long long vals[2];
+        int got = sscanf(q + 2, "%*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %llu %llu",
+                         &vals[0], &vals[1]);
+        if (got == 2) { utime = (unsigned long)vals[0]; stime = (unsigned long)vals[1]; }
+    }
+    fprintf(f, "%-16s pid=%-6d state=%c cpu=%lu wchan=%s syscall=%s\n",
+            name, (int)pid, st, utime + stime, wch[0] ? wch : "-", sc[0] ? sc : "-");
+    if (st == 'R') sample_threads(pid, f);
+}
+
 static void dump_diag(const char *why)
 {
-    char path[PATH_MAX], p[PATH_MAX], buf[512], v1[128], v2[128];
+    char path[PATH_MAX], v1[128], v2[128];
     snprintf(path, sizeof(path), "%s/diag.txt", g_work);
     FILE *f = fopen(path, "a");
     if (!f) return;
@@ -1046,22 +1134,9 @@ static void dump_diag(const char *why)
     fprintf(f, "hwservicemanager.ready=%s service.bootanim.exit=%s\n",
             pa_get(g_props, "hwservicemanager.ready", v1, sizeof(v1)) ? v1 : "(unset)",
             pa_get(g_props, "service.bootanim.exit", v2, sizeof(v2)) ? v2 : "(unset)");
-    for (int i = 0; i < g_nsvc; i++) {
-        if (g_svc[i].pid <= 0) continue;
-        snprintf(p, sizeof(p), "/proc/%d/stat", (int)g_svc[i].pid);
-        read_proc_line(p, buf, sizeof(buf));
-        char st = '?';
-        char *q = strrchr(buf, ')');
-        if (q && q[1] == ' ' && q[2]) st = q[2];
-        char wch[128];
-        snprintf(p, sizeof(p), "/proc/%d/wchan", (int)g_svc[i].pid);
-        read_proc_line(p, wch, sizeof(wch));
-        char sc[256];
-        snprintf(p, sizeof(p), "/proc/%d/syscall", (int)g_svc[i].pid);
-        read_proc_line(p, sc, sizeof(sc));
-        fprintf(f, "%-16s pid=%-6d state=%c wchan=%s syscall=%s\n",
-                g_svc[i].name, (int)g_svc[i].pid, st, wch[0] ? wch : "-", sc[0] ? sc : "-");
-    }
+    for (int i = 0; i < g_nsvc; i++)
+        if (g_svc[i].pid > 0) diag_one(f, g_svc[i].name, g_svc[i].pid);
+    if (g_prop_pid > 0) diag_one(f, "prop-service", g_prop_pid);
     fclose(f);
     logmsg("diag: %s written", why);
 }
@@ -1092,6 +1167,13 @@ static long long now_ms(void)
 static void start_logd(void)
 {
     char p[PATH_MAX];
+    static const char *const names[] = { "main", "system", "radio", "events", "crash" };
+    for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        char cur[PATH_MAX], old[PATH_MAX];
+        snprintf(cur, sizeof(cur), "%s/logcat-%s", g_work, names[i]);
+        snprintf(old, sizeof(old), "%s/logcat-%s.prev", g_work, names[i]);
+        rename(cur, old);
+    }
     snprintf(p, sizeof(p), "%s/dev/socket/logdw", g_root);
     unlink(p);
     int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
