@@ -2680,22 +2680,6 @@ static void guest_path(char *out, size_t n, const char *file)
     snprintf(out, n, "%s/guests/%s-%08x", g_data_dir, stem, h);
 }
 
-static void emu_write_request(const char *file, const emu_cfg *cfg)
-{
-    char req[PATH_MAX], tmp[PATH_MAX];
-    FILE *f;
-
-    mkdir(g_data_dir, 0755);
-    snprintf(req, sizeof(req), "%s/emulator.request", g_data_dir);
-    snprintf(tmp, sizeof(tmp), "%s.tmp", req);
-    f = fopen(tmp, "w");
-    if (!f) return;
-    fprintf(f, "IMAGE=%s\nNAV3=%d\nAUDIO=%d\nTOUCH=%d\nWIDTH=%d\nHEIGHT=%d\n",
-            file, cfg->nav3, cfg->audio, cfg->touch, cfg->w, cfg->h);
-    fclose(f);
-    rename(tmp, req);
-}
-
 static pid_t g_emu_pid = -1;
 
 static void emu_stop(void)
@@ -2789,7 +2773,7 @@ static int touch_state(int *x, int *y, int *down)
     return changed;
 }
 
-enum { EMU_VIEW, EMU_QUICK, EMU_QUICK_SETTINGS };
+enum { EMU_VIEW, EMU_QUICK, EMU_QUICK_SETTINGS, EMU_LOGS };
 
 typedef struct {
     int fd, w, h;
@@ -2946,6 +2930,187 @@ static void guest_send_touch(int fd, int x, int y, int down)
     if (fd >= 0) send(fd, cmd, sizeof(cmd), MSG_NOSIGNAL | MSG_DONTWAIT);
 }
 
+#define LOG_MAX_ROWS 256
+#define LOG_MAX_COLS 160
+
+static char g_log_rows[LOG_MAX_ROWS][LOG_MAX_COLS];
+static int g_log_nrows;
+
+static void log_row_add(const char *s, int n)
+{
+    if (n > LOG_MAX_COLS - 1) n = LOG_MAX_COLS - 1;
+    if (g_log_nrows == LOG_MAX_ROWS) {
+        memmove(g_log_rows[0], g_log_rows[1],
+                sizeof(g_log_rows[0]) * (LOG_MAX_ROWS - 1));
+        g_log_nrows--;
+    }
+    memcpy(g_log_rows[g_log_nrows], s, (size_t)n);
+    g_log_rows[g_log_nrows][n] = 0;
+    g_log_nrows++;
+}
+
+static void log_add_text(const char *s, int n, int scale, int maxw)
+{
+    char cur[LOG_MAX_COLS];
+    int len = 0, w = 0;
+
+    for (int i = 0; i < n; i++) {
+        unsigned ch = (unsigned char)s[i];
+        int cw;
+        if (ch == '\r') continue;
+        if (ch == '\t') ch = ' ';
+        if (ch < 0x20 || ch > 0x7e) ch = '?';
+        cw = ch >= BM_FONT_FIRST && ch < BM_FONT_FIRST + BM_FONT_N
+                 ? bm_font[ch - BM_FONT_FIRST][1] * scale : 0;
+        if (len && w + cw > maxw) {
+            log_row_add(cur, len);
+            len = 0;
+            w = 0;
+        }
+        if (len < LOG_MAX_COLS - 1) {
+            cur[len++] = (char)ch;
+            w += cw;
+        }
+    }
+    log_row_add(cur, len);
+}
+
+static void log_add_lines(const char *s, int n, int scale, int maxw)
+{
+    int i = 0;
+
+    while (i < n) {
+        int j = i;
+        while (j < n && s[j] != '\n') j++;
+        log_add_text(s + i, j - i, scale, maxw);
+        i = j + 1;
+    }
+}
+
+static void log_parse_android(const char *s, int n, int scale, int maxw)
+{
+    static char line[4096];
+    int i = 0;
+
+    while (i < n) {
+        int t0, tlen, m0, mlen, len;
+        i++;                                    /* priority byte */
+        t0 = i;
+        while (i < n && s[i]) i++;
+        tlen = i - t0;
+        if (i < n) i++;
+        m0 = i;
+        while (i < n && s[i]) i++;
+        mlen = i - m0;
+        if (i < n) i++;
+
+        if (tlen > 60) tlen = 60;
+        memcpy(line, s + t0, (size_t)tlen);
+        len = tlen;
+        if (len && mlen) {
+            line[len++] = ':';
+            line[len++] = ' ';
+        }
+        if (mlen > (int)sizeof(line) - len - 1) mlen = (int)sizeof(line) - len - 1;
+        if (mlen > 0) memcpy(line + len, s + m0, (size_t)mlen);
+        len += mlen;
+        log_add_lines(line, len, scale, maxw);
+    }
+}
+
+static char g_log_buf[65536];
+
+static void log_read(const char *path, int android, int scale, int maxw)
+{
+    struct stat st;
+    off_t len;
+    ssize_t got = 0;
+    int fd = open(path, O_RDONLY);
+    int cut;
+
+    if (fd < 0) {
+        log_add_text("(log not available yet)", 22, scale, maxw);
+        return;
+    }
+    if (fstat(fd, &st) < 0 || st.st_size <= 0) {
+        close(fd);
+        log_add_text("(log is empty)", 14, scale, maxw);
+        return;
+    }
+    len = st.st_size;
+    cut = len > (off_t)sizeof(g_log_buf) - 1;
+    if (cut && lseek(fd, len - (off_t)sizeof(g_log_buf) + 1, SEEK_SET) < 0) {
+        close(fd);
+        log_add_text("(log not readable)", 17, scale, maxw);
+        return;
+    }
+    if (cut) len = (off_t)sizeof(g_log_buf) - 1;
+    while (got < len) {
+        ssize_t r = read(fd, g_log_buf + got, (size_t)(len - got));
+        if (r <= 0) break;
+        got += r;
+    }
+    close(fd);
+    if (got <= 0) {
+        log_add_text("(log is empty)", 14, scale, maxw);
+        return;
+    }
+
+    int i = 0;
+    if (cut) {
+        if (android) {
+            int nul = 0;
+            while (i < got && nul < 2) {
+                if (!g_log_buf[i]) nul++;
+                i++;
+            }
+        } else {
+            while (i < got && g_log_buf[i] != '\n') i++;
+            if (i < got) i++;
+        }
+    }
+    if (android)
+        log_parse_android(g_log_buf + i, (int)got - i, scale, maxw);
+    else
+        log_add_lines(g_log_buf + i, (int)got - i, scale, maxw);
+}
+
+static void log_render(canvas *c, int android, const char *work)
+{
+    int scale = 1;
+    int gh = BM_FONT_H * scale;
+    int ts = 2;
+    int th = BM_FONT_H * ts;
+    int maxw = c->w - 2 * BM_FONT_ADVANCE;
+    int top, bottom, visible, start;
+    char path[PATH_MAX];
+
+    if (android)
+        snprintf(path, sizeof(path), "%s/logcat-main", work);
+    else
+        snprintf(path, sizeof(path), "%s/emulator.log", g_fm_root);
+
+    g_log_nrows = 0;
+    log_read(path, android, scale, maxw);
+
+    cnv_fill(c, DOS_BG);
+    cnv_text(c, BM_FONT_ADVANCE, gh / 3, ts, DOS_BRIGHT,
+             android ? "ANDROID LOG" : "EMULATOR LOG");
+
+    top = th + gh;
+    bottom = 2 * gh;
+    visible = (c->h - top - bottom) / gh;
+    if (visible < 1) visible = 1;
+    start = g_log_nrows > visible ? g_log_nrows - visible : 0;
+    for (int i = 0; i < visible && start + i < g_log_nrows; i++)
+        cnv_text(c, BM_FONT_ADVANCE, top + i * gh, scale, DOS_FG,
+                 g_log_rows[start + i]);
+
+    cnv_text(c, BM_FONT_ADVANCE, c->h - gh - gh / 2, scale, DOS_DIM,
+             android ? "VOL +/- EMULATOR LOG   POWER BACK"
+                     : "VOL +/- ANDROID LOG   POWER BACK");
+}
+
 static int emu_run(canvas *c, fm_state *s)
 {
     guest_fb g;
@@ -2958,7 +3123,9 @@ static int emu_run(canvas *c, fm_state *s)
     long long chord_at = 0;
     int view = EMU_VIEW;
     int qsel = 0;
-    int quick_rows = 3;
+    int quick_rows = 4;
+    int log_src = 0;
+    long long last_log = 0;
 
     memset(&g, 0, sizeof(g));
     g.fd = -1;
@@ -3023,6 +3190,10 @@ static int emu_run(canvas *c, fm_state *s)
             }
             if (view == EMU_VIEW) dirty = 1;
         }
+        if (view == EMU_LOGS && now - last_log >= 400) {
+            last_log = now;
+            dirty = 1;
+        }
 
         int tx, ty, td;
         if (touch_idx >= 0 && (pfd[touch_idx].revents & POLLIN)) {
@@ -3080,6 +3251,20 @@ static int emu_run(canvas *c, fm_state *s)
             dirty = 1;
         }
 
+        if (view == EMU_LOGS) {
+            for (int i = 0; i < n; i++) {
+                if (ev[i].value != 1) continue;
+                if (ev[i].code == KEY_VOLUMEUP_ || ev[i].code == KEY_VOLUMEDOWN_) {
+                    log_src ^= 1;
+                    last_log = 0;
+                    dirty = 1;
+                } else if (ev[i].code == KEY_POWER_) {
+                    view = EMU_QUICK;
+                    dirty = 1;
+                }
+            }
+        }
+
         if (view == EMU_QUICK) {
             int mv = 0, act = 0;
             for (int i = 0; i < n; i++) {
@@ -3099,6 +3284,11 @@ static int emu_run(canvas *c, fm_state *s)
                     s->state = FM_CONFIRM;
                     dirty = 1;
                 } else if (qsel == 2) {
+                    view = EMU_LOGS;
+                    log_src = 0;
+                    last_log = 0;
+                    dirty = 1;
+                } else if (qsel == 3) {
                     emu_stop();
                     break;
                 }
@@ -3106,25 +3296,29 @@ static int emu_run(canvas *c, fm_state *s)
         }
 
         if ((dirty || view == EMU_QUICK) && g_disp.type) {
-            guest_draw(c, &g);
-            if (!shown) {
-                int scl = ui_scale(c->w);
-                cnv_text_center(c, c->h / 2 - BM_FONT_H * scl, scl, DOS_FG,
-                                "STARTING ANDROID");
-                cnv_text_center(c, c->h / 2 + BM_FONT_H * scl, scl, DOS_DIM,
-                                "PLEASE WAIT");
+            if (view == EMU_LOGS) {
+                log_render(c, log_src, work);
+            } else {
+                guest_draw(c, &g);
+                if (!shown) {
+                    int scl = ui_scale(c->w);
+                    cnv_text_center(c, c->h / 2 - BM_FONT_H * scl, scl, DOS_FG,
+                                    "STARTING ANDROID");
+                    cnv_text_center(c, c->h / 2 + BM_FONT_H * scl, scl, DOS_DIM,
+                                    "PLEASE WAIT");
+                }
             }
             if (view == EMU_QUICK) {
                 menu_frame f;
                 int scl = ui_scale(c->w);
                 int gh = BM_FONT_H * scl;
-                static const char *lbl[] = { "RESUME", "SETTINGS", "CLOSE" };
+                static const char *lbl[] = { "RESUME", "SETTINGS", "LOGS", "CLOSE" };
                 menu_frame_geom(c, &f);
                 cnv_rect(c, 0, 0, c->w, c->h, 0x000000);
                 cnv_rect(c, f.x, f.top, f.w, f.bottom - f.top, 0x0a0a0a);
                 draw_menu_frame(c, &f, "EMULATOR MENU");
                 int y = f.body_y + 3 * gh;
-                for (int i = 0; i < 3; i++) {
+                for (int i = 0; i < 4; i++) {
                     if (i == qsel)
                         cnv_rect(c, f.x + 2 * BM_FONT_ADVANCE * scl, y - gh / 2,
                                  f.w - 4 * BM_FONT_ADVANCE * scl, gh + gh / 2, DOS_SEL_BG);
