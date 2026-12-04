@@ -21,6 +21,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
+#include <sys/prctl.h>
 #include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -66,6 +67,8 @@ static int g_fb = -1;
 static size_t g_fb_page;
 static prop_area *g_props;
 static int g_prop_listen = -1, g_input_listen = -1, g_host_listen = -1, g_log_fd = -1;
+static pid_t g_prop_pid = -1;
+static long long g_started_ms;
 static int g_guest_fd[MAX_CONN], g_nguest;
 static int g_host_fd = -1;
 static service g_svc[MAX_SVC];
@@ -74,6 +77,7 @@ static pid_t g_daemon[3];
 static volatile sig_atomic_t g_quit;
 
 static void write_status(const char *state);
+static long long now_ms(void);
 static int safe_work_path(const char *p);
 static void release_stale(void);
 static int lock_instance(void);
@@ -1020,8 +1024,71 @@ static void reap(void)
     }
 }
 
+static void read_proc_line(const char *path, char *out, size_t n)
+{
+    out[0] = 0;
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return;
+    ssize_t r = read(fd, out, n - 1);
+    close(fd);
+    if (r <= 0) { out[0] = 0; return; }
+    out[r] = 0;
+    for (char *p = out; *p; p++) if (*p == '\n') { *p = 0; break; }
+}
+
+static void dump_diag(const char *why)
+{
+    char path[PATH_MAX], p[PATH_MAX], buf[512], v1[128], v2[128];
+    snprintf(path, sizeof(path), "%s/diag.txt", g_work);
+    FILE *f = fopen(path, "a");
+    if (!f) return;
+    fprintf(f, "== %s at %lld ms\n", why, now_ms() - g_started_ms);
+    fprintf(f, "hwservicemanager.ready=%s service.bootanim.exit=%s\n",
+            pa_get(g_props, "hwservicemanager.ready", v1, sizeof(v1)) ? v1 : "(unset)",
+            pa_get(g_props, "service.bootanim.exit", v2, sizeof(v2)) ? v2 : "(unset)");
+    for (int i = 0; i < g_nsvc; i++) {
+        if (g_svc[i].pid <= 0) continue;
+        snprintf(p, sizeof(p), "/proc/%d/stat", (int)g_svc[i].pid);
+        read_proc_line(p, buf, sizeof(buf));
+        char st = '?';
+        char *q = strrchr(buf, ')');
+        if (q && q[1] == ' ' && q[2]) st = q[2];
+        char wch[128];
+        snprintf(p, sizeof(p), "/proc/%d/wchan", (int)g_svc[i].pid);
+        read_proc_line(p, wch, sizeof(wch));
+        char sc[256];
+        snprintf(p, sizeof(p), "/proc/%d/syscall", (int)g_svc[i].pid);
+        read_proc_line(p, sc, sizeof(sc));
+        fprintf(f, "%-16s pid=%-6d state=%c wchan=%s syscall=%s\n",
+                g_svc[i].name, (int)g_svc[i].pid, st, wch[0] ? wch : "-", sc[0] ? sc : "-");
+    }
+    fclose(f);
+    logmsg("diag: %s written", why);
+}
+
+static void poll_bootanim_exit(void)
+{
+    static int done;
+    char v[16];
+    if (done || !pa_get(g_props, "service.bootanim.exit", v, sizeof(v)) || v[0] != '1') return;
+    done = 1;
+    for (int i = 0; i < g_nsvc; i++) {
+        if (strcmp(g_svc[i].name, "bootanim") || g_svc[i].pid <= 0) continue;
+        kill(g_svc[i].pid, SIGTERM);
+        g_svc[i].pid = 0;
+        logmsg("boot animation finished");
+    }
+}
+
+static long long now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
 /* liblog sends every record to /dev/socket/logdw; without a receiver the
- * guest's own logs are lost. Keep them where adb.log and GuestLog read. */
+ * guest's own logs are lost. Keep them in the work dir, which survives a stop. */
 static void start_logd(void)
 {
     char p[PATH_MAX];
@@ -1053,7 +1120,7 @@ static void drain_logd(void)
                            id == 4 ? "main" : NULL;
         if (!name) continue;
         char p[PATH_MAX];
-        snprintf(p, sizeof(p), "%s/dev/log/%s", g_root, name);
+        snprintf(p, sizeof(p), "%s/logcat-%s", g_work, name);
         int fd = open(p, O_WRONLY | O_CREAT | O_APPEND, 0644);
         if (fd < 0) continue;
         ssize_t w = write(fd, buf + 11, (size_t)n - 11);
@@ -1172,10 +1239,35 @@ static void start_prop_service(void)
     memset(&sa, 0, sizeof(sa));
     sa.sun_family = AF_UNIX;
     snprintf(sa.sun_path, sizeof(sa.sun_path), "%s", p);
-    if (bind(g_prop_listen, (struct sockaddr *)&sa, sizeof(sa)) < 0 || listen(g_prop_listen, 8) < 0)
+    if (bind(g_prop_listen, (struct sockaddr *)&sa, sizeof(sa)) < 0 || listen(g_prop_listen, 8) < 0) {
         logmsg("property service: %s", strerror(errno));
-    else
-        chmod(p, 0666);
+        return;
+    }
+    chmod(p, 0666);
+    /* A dedicated process answers immediately, even while start_all() is
+     * still spawning services; otherwise early property setters time out. */
+    pid_t pid = fork();
+    if (pid == 0) {
+        signal(SIGTERM, SIG_DFL);
+        signal(SIGINT, SIG_DFL);
+        prctl(PR_SET_PDEATHSIG, SIGKILL);
+        for (;;) {
+            int c = accept(g_prop_listen, NULL, NULL);
+            if (c < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            serve_prop_client(c);
+            close(c);
+        }
+        _exit(0);
+    }
+    if (pid > 0) {
+        g_prop_pid = pid;
+        close(g_prop_listen);
+        g_prop_listen = -1;
+        logmsg("property service pid %d", (int)pid);
+    }
 }
 
 static int unix_listen(const char *path, int dgram)
@@ -1358,6 +1450,7 @@ static void release_mounts(void)
 
 static void cleanup(void)
 {
+    if (g_prop_pid > 0) kill(g_prop_pid, SIGTERM);
     for (int i = 0; i < g_nsvc; i++) if (g_svc[i].pid > 0) kill(g_svc[i].pid, SIGTERM);
     for (int i = 0; i < 3; i++) if (g_daemon[i] > 0) kill(g_daemon[i], SIGTERM);
     usleep(300000);
@@ -1462,23 +1555,25 @@ int main(int argc, char **argv)
     start_logd();
     start_input();
     start_all();
+    g_started_ms = now_ms();
+    {
+        char dp[PATH_MAX];
+        snprintf(dp, sizeof(dp), "%s/diag.txt", g_work);
+        FILE *df = fopen(dp, "w");
+        if (df) fclose(df);
+    }
     logmsg("guest started, root=%s api=%d %dx%d", g_root, g_api, g_w, g_h);
 
     while (!g_quit) {
         struct pollfd pfd[4 + MAX_CONN];
         int np = 0;
-        int pi = -1, ii = -1, hi = -1, li = -1;
-        if (g_prop_listen >= 0) { pi = np; pfd[np].fd = g_prop_listen; pfd[np].events = POLLIN; np++; }
+        int ii = -1, hi = -1, li = -1;
         if (g_input_listen >= 0) { ii = np; pfd[np].fd = g_input_listen; pfd[np].events = POLLIN; np++; }
         if (g_host_listen >= 0) { hi = np; pfd[np].fd = g_host_listen; pfd[np].events = POLLIN; np++; }
         if (g_log_fd >= 0) { li = np; pfd[np].fd = g_log_fd; pfd[np].events = POLLIN; np++; }
         for (int i = 0; i < g_nguest; i++) { pfd[np].fd = g_guest_fd[i]; pfd[np].events = 0; np++; }
         int n = poll(pfd, (nfds_t)np, 200);
         if (n < 0 && errno != EINTR) break;
-        if (pi >= 0 && (pfd[pi].revents & POLLIN)) {
-            int c = accept(g_prop_listen, NULL, NULL);
-            if (c >= 0) { serve_prop_client(c); close(c); }
-        }
         if (ii >= 0 && (pfd[ii].revents & POLLIN)) {
             int c = accept(g_input_listen, NULL, NULL);
             if (c >= 0 && g_nguest < MAX_CONN) { g_guest_fd[g_nguest++] = c; logmsg("input client connected"); }
@@ -1494,6 +1589,12 @@ int main(int argc, char **argv)
             if (r == (ssize_t)sizeof(cmd)) handle_touch(cmd[0], cmd[1], cmd[2]);
             else if (r == 0) { close(g_host_fd); g_host_fd = -1; }
         }
+        poll_bootanim_exit();
+        long long up = now_ms() - g_started_ms;
+        static int d1, d2, d3;
+        if (!d1 && up >= 15000) { d1 = 1; dump_diag("15s"); }
+        if (!d2 && up >= 45000) { d2 = 1; dump_diag("45s"); }
+        if (!d3 && up >= 120000) { d3 = 1; dump_diag("120s"); }
         reap();
     }
     cleanup();

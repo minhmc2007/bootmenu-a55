@@ -2880,10 +2880,16 @@ static void guest_fb_refresh(guest_fb *g)
 {
     size_t n = (size_t)g->w * g->h;
     const uint32_t *src = (const uint32_t *)g->map;
-    for (size_t i = 0; i < n; i++) {
-        uint32_t v = src[i];
-        g->px[i] = ((v & 0xff) << 16) | (v & 0xff00) | ((v >> 16) & 0xff);
-    }
+    for (size_t i = 0; i < n; i++)
+        g->px[i] = __builtin_bswap32(src[i]) >> 8;
+}
+
+static int guest_fb_has_content(const guest_fb *g)
+{
+    size_t n = (size_t)g->w * g->h;
+    for (size_t i = 0; i < n; i++)
+        if (g->px[i] & 0xffffff) return 1;
+    return 0;
 }
 
 static void guest_rect(const canvas *c, const guest_fb *g, int *dx, int *dy, int *dw, int *dh)
@@ -2903,6 +2909,10 @@ static void guest_draw(canvas *c, const guest_fb *g)
 {
     int dx, dy, dw, dh;
     guest_rect(c, g, &dx, &dy, &dw, &dh);
+    if (dx == 0 && dy == 0 && dw == g->w && dh == g->h) {
+        memcpy(c->px, g->px, (size_t)g->w * g->h * 4);
+        return;
+    }
     cnv_rect(c, 0, 0, c->w, c->h, 0x000000);
     for (int y = 0; y < dh; y++) {
         int sy = (int)((long long)y * g->h / dh);
@@ -2943,7 +2953,7 @@ static int emu_run(canvas *c, fm_state *s)
     char work[PATH_MAX];
     int host = -1;
     long long started = now_ms(), last_frame = 0;
-    int dirty = 1;
+    int dirty = 1, shown = 0;
     int vol_up = 0, vol_down = 0, chord = 0;
     long long chord_at = 0;
     int view = EMU_VIEW;
@@ -3007,6 +3017,10 @@ static int emu_run(canvas *c, fm_state *s)
         if (now - last_frame >= 33) {
             guest_fb_refresh(&g);
             last_frame = now;
+            if (!shown && guest_fb_has_content(&g)) {
+                shown = 1;
+                bm_log("guest: first frame after %lld ms", now_ms() - started);
+            }
             if (view == EMU_VIEW) dirty = 1;
         }
 
@@ -3093,6 +3107,13 @@ static int emu_run(canvas *c, fm_state *s)
 
         if ((dirty || view == EMU_QUICK) && g_disp.type) {
             guest_draw(c, &g);
+            if (!shown) {
+                int scl = ui_scale(c->w);
+                cnv_text_center(c, c->h / 2 - BM_FONT_H * scl, scl, DOS_FG,
+                                "STARTING ANDROID");
+                cnv_text_center(c, c->h / 2 + BM_FONT_H * scl, scl, DOS_DIM,
+                                "PLEASE WAIT");
+            }
             if (view == EMU_QUICK) {
                 menu_frame f;
                 int scl = ui_scale(c->w);
