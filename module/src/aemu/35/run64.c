@@ -1150,7 +1150,7 @@ static long trap2(long nr, long *a, void *uc, char **pbp) {
     case NR_close: {
         if (is_nl_fd((int)a[0])) nl_close((int)a[0]);
         if (is_binder_fd((int)a[0])) binder_closed((int)a[0]);
-        if (a[0] < sizeof g_ashfd) g_ashfd[a[0]] = 0;
+        if ((unsigned long)a[0] < sizeof g_ashfd) g_ashfd[a[0]] = 0;
         return S1(nr, a[0]);
     }
     case NR_execve:
