@@ -165,6 +165,9 @@ static void prepare_props(const char *base)
         if (in) fclose(in);
         if (out) fclose(out);
     }
+    /* bionic refuses to map an area writable by group or other, and the
+     * boot environment runs with umask 0, which makes fopen create 0666. */
+    chmod(path, 0644);
     g_props = pa_open(path);
     if (!g_props) g_props = pa_create(path, 131072);
     if (!g_props) { logmsg("property area failed at %s", path); return; }
