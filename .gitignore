@@ -5,3 +5,6 @@ module/logs/
 .DS_Store
 module/engine/
 module/bin/aemu_guest
+module/alpine/*.tar.gz
+module/alpine/*.tar.xz
+module/alpine/.*.tar.xz

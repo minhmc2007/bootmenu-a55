@@ -15,14 +15,16 @@ fi
 
 # Alpine rootfs lives on /data, not in the module dir: it survives module
 # updates and is writable. The tarball is only an installer payload.
-ALPINE_TARBALL="$MODPATH/alpine/alpine-minirootfs-3.22.8-aarch64.tar.gz"
+ALPINE_TARBALL="$MODPATH/alpine/alpine-3.22-arm64-rootfs.tar.gz"
 ALPINE_DIR=/data/local/alpine
-if [ -f "$ALPINE_DIR/bin/busybox" ]; then
+ALPINE_STAMP="$ALPINE_DIR/.bootmenu-payload"
+if [ -f "$ALPINE_DIR/bin/busybox" ] && [ "$(cat "$ALPINE_STAMP" 2>/dev/null)" = "${ALPINE_TARBALL##*/}" ]; then
     ui_print "- alpine: kept $ALPINE_DIR"
 elif [ -f "$ALPINE_TARBALL" ]; then
     ui_print "- alpine: extracting"
     mkdir -p "$ALPINE_DIR"
     if tar -xzf "$ALPINE_TARBALL" -C "$ALPINE_DIR" && [ -f "$ALPINE_DIR/bin/busybox" ]; then
+        echo "${ALPINE_TARBALL##*/}" > "$ALPINE_STAMP"
         ui_print "- alpine: ready"
     else
         ui_print "! alpine: extraction failed, menu shows Alpine as not installed"
