@@ -19,7 +19,7 @@ into an Alpine Linux console on the same screen.
 Tap a menu button to select it, or tap **Help** for the menu and console
 controls. Any VOL, POWER, or touch input cancels the countdown.
 
-Built for the Samsung Galaxy A56 (SM-A556E, OneUI 9 / Android 17, firmware
+Built for the Samsung Galaxy A55 (SM-A556E, OneUI 9 / Android 17, firmware
 `AP_A556EXXUIEZJ1`). Other KernelSU-rooted aarch64 Samsungs with OneUI 9
 should work too.
 
